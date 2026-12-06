@@ -1,13 +1,5 @@
-provenance:
-  status: captured
-  origin:
-    crate_version: 0.9.4
-    source_sha256: 338d826f501fc1fdae865bc0c7fe29dc76c815b75b29334cc9f03a5fa3d4b747
-    adapter_sha256: 0367946deb6ec8b8bbf5405947170f59b6489be0035de52debdd00d381f3ea12
-    job_sha256: 3aeba4050db6f91d331d6acb89ca0a9b1904e3d99e62fbae2f3055ca3a719e1f
-    git_commit: ca17bb58efd655d289fda1043ec91b4eb63407d8
-document:
-  mode: unified
+parent: dynamo_v2-0.9.2
+execution: executions/gpt_oss--dynamo_v2-0.9.4.yaml
 changes:
   interrupted_reasoning_then_response:
     case_key: interrupted_reasoning_then_response
@@ -508,73 +500,3 @@ changes:
             kind: tool_call
             name: null
         - expected: []
-metadata_changes:
-  interrupted_reasoning_then_response:
-    parser_path: unified
-    init:
-      named_tool: null
-      starting_state: None
-      tool_output_mode: Native
-    dynamo_v2_capture_provenance:
-      implementation: dynamo_v2
-      version: 0.9.4
-      git_commit: ca17bb58efd655d289fda1043ec91b4eb63407d8
-      source_sha256: 338d826f501fc1fdae865bc0c7fe29dc76c815b75b29334cc9f03a5fa3d4b747
-      adapter_sha256: 0367946deb6ec8b8bbf5405947170f59b6489be0035de52debdd00d381f3ea12
-      job_sha256: 3aeba4050db6f91d331d6acb89ca0a9b1904e3d99e62fbae2f3055ca3a719e1f
-      crate_checksum: null
-      reasoning_version: 10.2.4
-      results_sha256: 2b42a8c9965daf1b139271d806e91a7016eaed5216e8e3c7d99a0a5fad55f71a
-      cargo_lock_sha256: 47bb5ec2466bdc24cf2ac9360b9115b60a370b14f5b73311ecfd13005288abaf
-  reason_markup_in_arg_consistent:
-    parser_path: unified
-    init:
-      named_tool: null
-      starting_state: None
-      tool_output_mode: Native
-    dynamo_v2_capture_provenance:
-      implementation: dynamo_v2
-      version: 0.9.4
-      git_commit: ca17bb58efd655d289fda1043ec91b4eb63407d8
-      source_sha256: 338d826f501fc1fdae865bc0c7fe29dc76c815b75b29334cc9f03a5fa3d4b747
-      adapter_sha256: 0367946deb6ec8b8bbf5405947170f59b6489be0035de52debdd00d381f3ea12
-      job_sha256: 3aeba4050db6f91d331d6acb89ca0a9b1904e3d99e62fbae2f3055ca3a719e1f
-      crate_checksum: null
-      reasoning_version: 10.2.4
-      results_sha256: 2b42a8c9965daf1b139271d806e91a7016eaed5216e8e3c7d99a0a5fad55f71a
-      cargo_lock_sha256: 47bb5ec2466bdc24cf2ac9360b9115b60a370b14f5b73311ecfd13005288abaf
-  reason_markup_in_arg_with_text_consistent:
-    parser_path: unified
-    init:
-      named_tool: null
-      starting_state: None
-      tool_output_mode: Native
-    dynamo_v2_capture_provenance:
-      implementation: dynamo_v2
-      version: 0.9.4
-      git_commit: ca17bb58efd655d289fda1043ec91b4eb63407d8
-      source_sha256: 338d826f501fc1fdae865bc0c7fe29dc76c815b75b29334cc9f03a5fa3d4b747
-      adapter_sha256: 0367946deb6ec8b8bbf5405947170f59b6489be0035de52debdd00d381f3ea12
-      job_sha256: 3aeba4050db6f91d331d6acb89ca0a9b1904e3d99e62fbae2f3055ca3a719e1f
-      crate_checksum: null
-      reasoning_version: 10.2.4
-      results_sha256: 2b42a8c9965daf1b139271d806e91a7016eaed5216e8e3c7d99a0a5fad55f71a
-      cargo_lock_sha256: 47bb5ec2466bdc24cf2ac9360b9115b60a370b14f5b73311ecfd13005288abaf
-  tool_body_whitespace:
-    parser_path: unified
-    init:
-      named_tool: null
-      starting_state: None
-      tool_output_mode: Native
-    dynamo_v2_capture_provenance:
-      implementation: dynamo_v2
-      version: 0.9.4
-      git_commit: ca17bb58efd655d289fda1043ec91b4eb63407d8
-      source_sha256: 338d826f501fc1fdae865bc0c7fe29dc76c815b75b29334cc9f03a5fa3d4b747
-      adapter_sha256: 0367946deb6ec8b8bbf5405947170f59b6489be0035de52debdd00d381f3ea12
-      job_sha256: 3aeba4050db6f91d331d6acb89ca0a9b1904e3d99e62fbae2f3055ca3a719e1f
-      crate_checksum: null
-      reasoning_version: 10.2.4
-      results_sha256: 2b42a8c9965daf1b139271d806e91a7016eaed5216e8e3c7d99a0a5fad55f71a
-      cargo_lock_sha256: 47bb5ec2466bdc24cf2ac9360b9115b60a370b14f5b73311ecfd13005288abaf
-document_overrides: {}

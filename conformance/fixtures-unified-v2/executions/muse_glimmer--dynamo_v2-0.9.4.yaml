@@ -1,0 +1,29 @@
+schema_version: 1
+family: muse_glimmer
+implementation: dynamo_v2
+version: 0.9.4
+checkpoint:
+  document:
+    mode: unified
+  document_overrides: {}
+  provenance:
+    status: captured
+    origin:
+      crate_version: 0.9.4
+      source_sha256: 338d826f501fc1fdae865bc0c7fe29dc76c815b75b29334cc9f03a5fa3d4b747
+      adapter_sha256: 0367946deb6ec8b8bbf5405947170f59b6489be0035de52debdd00d381f3ea12
+      job_sha256: 5ed941ba3d3e70b3066c85dd000d7ea465db79d3f9d9fb716d61e84cd3e70fcd
+      git_commit: ca17bb58efd655d289fda1043ec91b4eb63407d8
+cases:
+- interrupted_reasoning_then_response
+defaults:
+  parser_path: unified
+  init:
+    named_tool: null
+    starting_state: None
+    tool_output_mode: Native
+  dynamo_v2_capture_provenance: receipts/muse_glimmer--dynamo_v2-0.9.4--receipt-001.yaml
+exceptions: {}
+receipts:
+  receipts/muse_glimmer--dynamo_v2-0.9.4--receipt-001.yaml:
+  - interrupted_reasoning_then_response

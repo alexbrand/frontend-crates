@@ -1,0 +1,29 @@
+schema_version: 1
+family: kimi_k2
+implementation: dynamo_v2
+version: 0.9.4
+checkpoint:
+  document:
+    mode: unified
+  document_overrides: {}
+  provenance:
+    status: captured
+    origin:
+      crate_version: 0.9.4
+      source_sha256: 338d826f501fc1fdae865bc0c7fe29dc76c815b75b29334cc9f03a5fa3d4b747
+      adapter_sha256: 0367946deb6ec8b8bbf5405947170f59b6489be0035de52debdd00d381f3ea12
+      job_sha256: e9b337f84aea0d4a1c5129bffd4b2418fe3d683dbdbea66b30e46600433e9d4c
+      git_commit: ca17bb58efd655d289fda1043ec91b4eb63407d8
+cases:
+- tool_body_whitespace
+defaults:
+  parser_path: unified
+  init:
+    named_tool: null
+    starting_state: None
+    tool_output_mode: Native
+  dynamo_v2_capture_provenance: receipts/kimi_k2--dynamo_v2-0.9.4--receipt-001.yaml
+exceptions: {}
+receipts:
+  receipts/kimi_k2--dynamo_v2-0.9.4--receipt-001.yaml:
+  - tool_body_whitespace
