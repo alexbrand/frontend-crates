@@ -1,0 +1,28 @@
+name: cleanup closed PR Bazel cache
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Delete Bazel caches for the closed PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          cache_ids=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/caches?ref=refs/heads/pull-request/${PR_NUMBER}&per_page=100" \
+            --jq ".actions_caches[] | select((.key | startswith(\"bazel-v3-\")) and (.key | contains(\"-pr-${PR_NUMBER}-\"))) | .id")
+          while IFS= read -r cache_id; do
+            [[ -n "$cache_id" ]] || continue
+            gh api --method DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/${cache_id}"
+          done <<< "$cache_ids"

@@ -73,6 +73,12 @@ jobs:
     runs-on:
       group: Fastchecker
     timeout-minutes: 60
+    concurrency:
+      group: bazel-cache-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      actions: write
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
@@ -83,23 +89,43 @@ jobs:
         id: plan
         run: ci/bazel/ci.sh plan
 
-      - name: Restore Bazel caches
-        id: cache
+      - name: Restore main Bazel cache
+        id: main-cache
         uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        continue-on-error: true
         with:
           path: ${{ steps.plan.outputs.paths }}
-          key: ${{ steps.plan.outputs.key }}
-          restore-keys: ${{ steps.plan.outputs.restore-prefix }}
+          key: ${{ steps.plan.outputs.main-key }}
+          restore-keys: ${{ steps.plan.outputs.main-restore-prefix }}
+
+      - name: Restore this PR's Bazel cache
+        id: pr-cache
+        if: ${{ steps.plan.outputs.pr-number != '' }}
+        uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        continue-on-error: true
+        with:
+          path: ${{ steps.plan.outputs.paths }}
+          key: ${{ steps.plan.outputs.pr-key }}
+          restore-keys: ${{ steps.plan.outputs.pr-restore-prefix }}
 
       - name: Build and test with Bazel
         run: ci/bazel/ci.sh test
 
       - name: Save Bazel caches
-        if: ${{ !cancelled() && steps.plan.outputs.save == 'true' && steps.cache.outputs.cache-hit != 'true' }}
+        id: save-cache
+        if: ${{ !cancelled() && steps.plan.outputs.save == 'true' && ((steps.plan.outputs.pr-number != '' && steps.pr-cache.outputs.cache-hit != 'true') || (steps.plan.outputs.pr-number == '' && steps.main-cache.outputs.cache-hit != 'true')) }}
         uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
+        continue-on-error: true
         with:
           path: ${{ steps.plan.outputs.paths }}
-          key: ${{ steps.cache.outputs.cache-primary-key }}
+          key: ${{ steps.plan.outputs.pr-number != '' && steps.pr-cache.outputs.cache-primary-key || steps.main-cache.outputs.cache-primary-key }}
+
+      - name: Remove older Bazel caches for this PR
+        if: ${{ !cancelled() && steps.plan.outputs.pr-number != '' && (steps.save-cache.outcome == 'success' || steps.pr-cache.outputs.cache-hit == 'true') }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ci/bazel/ci.sh prune-pr-cache "${{ steps.plan.outputs.pr-number }}" "${{ steps.plan.outputs.pr-key }}"
 
   rust:
     needs: prepare
