@@ -3,6 +3,14 @@
 
 //! Storage normalization shared by the native publisher and downstream runners.
 
+pub const NATIVE_LATEST: &str = "main";
+
+/// Identify the versionless native capture by implementation and filename.
+pub fn is_native_latest(path: &str, implementation: &str) -> bool {
+    implementation == "dynamo_v2"
+        && path.rsplit('/').find(|part| !part.is_empty()) == Some("dynamo_v2.yaml")
+}
+
 pub type Result<T> = std::result::Result<T, String>;
 
 /// Typed operations keep schema and argument scalars out of a JSON round trip.
@@ -203,9 +211,64 @@ pub fn family<V: Value>(document: &V) -> Result<V> {
     ])
 }
 
-/// Reconstruct complete per-record metadata; references are never deep-merged.
-pub fn metadata<V: Value>(document: &V, stored: &V) -> Result<V> {
+/// Validate native metadata for both compact sources and resolved records.
+pub fn native_context<V: Value>(context: &V) -> Result<()> {
+    fields(context, &["mode", "record_metadata"], &[])?;
+    let metadata = context.field("record_metadata")?;
+    fields(metadata, &["parser_path"], &[])?;
+    if context.field("mode")?.as_text()? != "unified"
+        || metadata.field("parser_path")?.as_text()? != "unified"
+    {
+        return Err("native Latest requires a UnifiedParser observation".into());
+    }
+    Ok(())
+}
+
+/// Validate compact native Latest metadata before indexing or expanding records.
+pub fn native_header<V: Value>(document: &V) -> Result<()> {
+    if !is_normalized(document) {
+        return Err("invalid normalized native Latest schema".into());
+    }
+    fields(
+        document,
+        &[
+            "schema_version",
+            "document",
+            "contexts",
+            "record_defaults",
+            "records",
+        ],
+        &[],
+    )?;
+    let header = document.field("document")?;
+    fields(header, &["mode"], &[])?;
+    if header.field("mode")?.as_text()? != "unified" {
+        return Err("invalid native Latest mode".into());
+    }
+    let contexts = document.field("contexts")?;
+    for (_, context) in contexts.entries()? {
+        native_context(context)?;
+    }
     let defaults = document.field("record_defaults")?;
+    fields(defaults, &["context"], &[])?;
+    contexts.field(defaults.field("context")?.as_text()?)?;
+    Ok(())
+}
+
+/// Reconstruct complete per-record metadata; references are never deep-merged.
+pub fn metadata<V: Value>(document: &V, stored: &V, native: bool) -> Result<V> {
+    let defaults = document.field("record_defaults")?;
+    let mut context = reference(
+        document.field("contexts")?,
+        stored.get("context").unwrap_or(defaults.field("context")?),
+    )?;
+    if context.get("captured_with").is_some() || context.get("capture_origin").is_some() {
+        return Err("normalized context repeats producer fields".into());
+    }
+    if native {
+        context.entries()?;
+        return Ok(context);
+    }
     let origins = document.field("origins")?;
     let mut producer = reference(
         document.field("producers")?,
@@ -218,13 +281,6 @@ pub fn metadata<V: Value>(document: &V, stored: &V) -> Result<V> {
         let origin = reference(origins, origin)?;
         producer.set("capture_origin", origin)?;
     }
-    let mut context = reference(
-        document.field("contexts")?,
-        stored.get("context").unwrap_or(defaults.field("context")?),
-    )?;
-    if context.get("captured_with").is_some() || context.get("capture_origin").is_some() {
-        return Err("normalized context repeats producer fields".into());
-    }
     for (name, value) in producer.entries()? {
         context.set(name, value.clone())?;
     }
@@ -233,53 +289,79 @@ pub fn metadata<V: Value>(document: &V, stored: &V) -> Result<V> {
 
 /// Expand a latest snapshot without touching historical files or literal payloads.
 pub fn snapshot<V: Value>(document: &V, authored: &V) -> Result<V> {
+    expand_snapshot(document, authored, None)
+}
+
+/// Expand a native capture and attach its physical source path for downloads.
+pub fn native_snapshot<V: Value>(document: &V, authored: &V, path: &str) -> Result<V> {
+    expand_snapshot(document, authored, Some(path))
+}
+
+fn expand_snapshot<V: Value>(document: &V, authored: &V, native_path: Option<&str>) -> Result<V> {
+    let native = native_path.is_some();
     if !is_normalized(document) {
+        if native {
+            return Err("invalid normalized native Latest schema".into());
+        }
         return Ok(document.clone());
     }
-    fields(
-        document,
-        &[
-            "schema_version",
-            "provenance",
-            "document",
-            "origins",
-            "producers",
-            "contexts",
-            "record_defaults",
-            "records",
-        ],
-        &[
-            "capture_selection",
-            "execution_proof",
-            "historical_evidence",
-        ],
-    )?;
-    let library = requests(authored)?;
-    let origins = document.field("origins")?;
-    let mut provenance = document.field("provenance")?.clone();
-    if let Some(origin) = provenance.get("origin") {
-        let origin = reference(origins, origin)?;
-        provenance.set("origin", origin)?;
-    }
     let defaults = document.field("record_defaults")?;
-    fields(defaults, &["member", "producer", "context"], &[])?;
-    let mut records = V::object();
-    for (identity, stored) in document.field("records")?.entries()? {
+    let provenance = if native {
+        native_header(document)?;
+        None
+    } else {
         fields(
-            stored,
-            &["case_key"],
+            document,
             &[
-                "request",
-                "stimulus",
-                "output",
-                "error",
-                "unavailable",
-                "producer",
-                "context",
-                "member",
-                "suppress_inherited_from",
+                "schema_version",
+                "provenance",
+                "document",
+                "origins",
+                "producers",
+                "contexts",
+                "record_defaults",
+                "records",
+            ],
+            &[
+                "capture_selection",
+                "execution_proof",
+                "historical_evidence",
             ],
         )?;
+        fields(defaults, &["member", "producer", "context"], &[])?;
+        let mut provenance = document.field("provenance")?.clone();
+        if let Some(origin) = provenance.get("origin") {
+            let origin = reference(document.field("origins")?, origin)?;
+            provenance.set("origin", origin)?;
+        }
+        Some(provenance)
+    };
+    let library = requests(authored)?;
+    let mut records = V::object();
+    for (identity, stored) in document.field("records")?.entries()? {
+        if native {
+            fields(
+                stored,
+                &["case_key", "request"],
+                &["output", "error", "unavailable", "context"],
+            )?;
+        } else {
+            fields(
+                stored,
+                &["case_key"],
+                &[
+                    "request",
+                    "stimulus",
+                    "output",
+                    "error",
+                    "unavailable",
+                    "producer",
+                    "context",
+                    "member",
+                    "suppress_inherited_from",
+                ],
+            )?;
+        }
         if stored.get("request").is_some() == stored.get("stimulus").is_some() {
             return Err("normalized record needs exactly one stimulus".into());
         }
@@ -290,7 +372,7 @@ pub fn snapshot<V: Value>(document: &V, authored: &V) -> Result<V> {
         if states.len() != 1 {
             return Err("normalized record needs exactly one observation".into());
         }
-        let context = metadata(document, stored)?;
+        let context = metadata(document, stored, native)?;
         let stimulus = if let Some(request) = stored.get("request") {
             object(&[
                 ("inline", reference(&library, request)?),
@@ -315,10 +397,14 @@ pub fn snapshot<V: Value>(document: &V, authored: &V) -> Result<V> {
         let mut wrapped = object(&[
             (
                 "member",
-                stored
-                    .get("member")
-                    .unwrap_or(defaults.field("member")?)
-                    .clone(),
+                if let Some(path) = native_path {
+                    V::text(path)
+                } else {
+                    stored
+                        .get("member")
+                        .unwrap_or(defaults.field("member")?)
+                        .clone()
+                },
             ),
             ("value", value),
         ])?;
@@ -342,7 +428,9 @@ pub fn snapshot<V: Value>(document: &V, authored: &V) -> Result<V> {
         }
     }
     result.set("schema_version", V::integer(2))?;
-    result.set("provenance", provenance)?;
+    if let Some(provenance) = provenance {
+        result.set("provenance", provenance)?;
+    }
     result.set("records", records)?;
     Ok(result)
 }

@@ -7,6 +7,8 @@ use anyhow::{Result, anyhow};
 #[path = "../../src/normalization.rs"]
 mod storage;
 
+pub use storage::{NATIVE_LATEST, is_native_latest};
+
 impl storage::Value for Node {
     fn object() -> Self {
         Node::map()
@@ -74,13 +76,24 @@ pub fn is_normalized(document: &Node) -> bool {
     storage::is_normalized(document)
 }
 
-pub fn summary_records(document: &Node) -> Result<Node> {
+pub fn native_snapshot(document: &Node, authored: &Node, path: &str) -> Result<Node> {
+    storage::native_snapshot(document, authored, path).map_err(|e| anyhow!(e))
+}
+
+pub fn native_context(document: &Node) -> Result<()> {
+    storage::native_context(document).map_err(|e| anyhow!(e))
+}
+
+pub fn summary_records(document: &Node, native: bool) -> Result<Node> {
+    if native {
+        storage::native_header(document).map_err(|e| anyhow!(e))?;
+    }
     let mut result = Node::map();
     for (id, stored) in document.field("records")?.mapping()? {
         let mut value = Node::map();
         value.set(
             "document",
-            storage::metadata(document, stored).map_err(|e| anyhow!(e))?,
+            storage::metadata(document, stored, native).map_err(|e| anyhow!(e))?,
         )?;
         let mut observation = Node::map();
         for (source, target) in [

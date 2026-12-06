@@ -1,7 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 import { sha256 } from './data.js';
-import { canonicalJson, isMapping, hasField, mergeMappings } from './values.js';
+import { canonicalJson, isMapping, hasField, mergeMappings, sameValue } from './values.js';
+
+export const NATIVE_LATEST = 'main';
+export const isNativeLatest = (path, implementation) =>
+  implementation === 'dynamo_v2' && typeof path === 'string' && path.split('/').filter(Boolean).at(-1) === 'dynamo_v2.yaml';
 
 export const isNormalized = value => value?.schema_version === 3 || value?.schema_version === 3n;
 const clone = value => structuredClone(value);
@@ -67,22 +71,42 @@ export async function expandFamily(document) {
   return { input_document: { family: document.family }, golden_document: { family: document.family }, cases };
 }
 
-export async function expandSnapshot(document, authored) {
-  if (!isNormalized(document)) return document;
-  fields(document, ['schema_version', 'provenance', 'document', 'origins', 'producers', 'contexts', 'record_defaults', 'records'],
-    ['capture_selection', 'execution_proof', 'historical_evidence']);
+export function validateNativeContext(context) {
+  if (!sameValue(context, { mode: 'unified', record_metadata: { parser_path: 'unified' } })) {
+    throw new Error('native Latest requires a UnifiedParser observation');
+  }
+}
+
+export async function expandSnapshot(document, authored, resource = null) {
+  const native = isNativeLatest(resource?.path, resource?.implementation);
+  if (!isNormalized(document)) {
+    if (native) throw new Error('invalid normalized native Latest schema');
+    return document;
+  }
+  if (native) {
+    fields(document, ['schema_version', 'document', 'contexts', 'record_defaults', 'records']);
+    fields(document.record_defaults, ['context']);
+    if (!sameValue(document.document, { mode: 'unified' })) throw new Error('invalid native Latest mode');
+    for (const context of Object.values(document.contexts)) validateNativeContext(context);
+    reference(document.contexts, document.record_defaults.context);
+  } else {
+    fields(document, ['schema_version', 'provenance', 'document', 'origins', 'producers', 'contexts', 'record_defaults', 'records'],
+      ['capture_selection', 'execution_proof', 'historical_evidence']);
+    for (const key of ['origins', 'producers']) fields(document[key], Object.keys(document[key]));
+    fields(document.record_defaults, ['member', 'producer', 'context']);
+  }
   const requests = await expandRequests(authored);
-  for (const key of ['origins', 'producers', 'contexts', 'records']) fields(document[key], Object.keys(document[key]));
-  const provenance = clone(document.provenance);
-  if (Object.hasOwn(provenance, 'origin')) provenance.origin = reference(document.origins, provenance.origin);
-  fields(document.record_defaults, ['member', 'producer', 'context']);
+  for (const key of ['contexts', 'records']) fields(document[key], Object.keys(document[key]));
+  const provenance = native ? null : clone(document.provenance);
+  if (provenance && Object.hasOwn(provenance, 'origin')) provenance.origin = reference(document.origins, provenance.origin);
   const records = Object.create(null);
   for (const [identity, stored] of Object.entries(document.records)) {
-    fields(stored, ['case_key'], ['request', 'stimulus', 'output', 'error', 'unavailable', 'producer', 'context', 'member', 'suppress_inherited_from']);
+    if (native) fields(stored, ['case_key', 'request'], ['output', 'error', 'unavailable', 'context']);
+    else fields(stored, ['case_key'], ['request', 'stimulus', 'output', 'error', 'unavailable', 'producer', 'context', 'member', 'suppress_inherited_from']);
     if (Object.hasOwn(stored, 'request') === Object.hasOwn(stored, 'stimulus')) throw new Error('normalized record needs exactly one stimulus');
     const states = ['output', 'error', 'unavailable'].filter(key => Object.hasOwn(stored, key));
     if (states.length !== 1) throw new Error('normalized record needs exactly one observation');
-    const producer = reference(document.producers, Object.hasOwn(stored, 'producer') ? stored.producer : document.record_defaults.producer);
+    const producer = native ? {} : reference(document.producers, Object.hasOwn(stored, 'producer') ? stored.producer : document.record_defaults.producer);
     fields(producer, [], ['captured_with', 'capture_origin']);
     if (Object.hasOwn(producer, 'capture_origin') && producer.capture_origin !== null) producer.capture_origin = reference(document.origins, producer.capture_origin);
     const context = reference(document.contexts, Object.hasOwn(stored, 'context') ? stored.context : document.record_defaults.context);
@@ -91,11 +115,11 @@ export async function expandSnapshot(document, authored) {
     const stimulus = Object.hasOwn(stored, 'request')
       ? { inline: reference(requests, stored.request), semantic_sha256: stored.request } : clone(stored.stimulus);
     const state = states[0];
-    records[identity] = { member: Object.hasOwn(stored, 'member') ? stored.member : document.record_defaults.member, value: {
+    records[identity] = { member: native ? resource.path : Object.hasOwn(stored, 'member') ? stored.member : document.record_defaults.member, value: {
       case_key: stored.case_key, document: mergeMappings(context, producer), stimulus,
       observation: { [state === 'output' ? 'value' : state]: clone(stored[state]) } } };
     if (Object.hasOwn(stored, 'suppress_inherited_from')) records[identity].suppress_inherited_from = stored.suppress_inherited_from;
   }
   return { ...Object.fromEntries(Object.entries(document).filter(([key]) => !['origins', 'producers', 'contexts', 'record_defaults', 'records'].includes(key))),
-    schema_version: typeof document.schema_version === 'bigint' ? 2n : 2, provenance, records };
+    schema_version: typeof document.schema_version === 'bigint' ? 2n : 2, ...(native ? {} : { provenance }), records };
 }

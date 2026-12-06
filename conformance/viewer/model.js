@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 import { canonicalArguments, sameValue, isMapping, mappingEntries, getField, hasField, setField, deleteField, mergeMappings, compareText, parseJson } from './values.js';
 
+import { isNativeLatest, NATIVE_LATEST } from './normalization.js';
+
 export const captureStatusLabels = {pass: 'Matches GOLDEN', documented: 'Documented differences', diverge: 'Different than GOLDEN',
   error: 'Parser errors', leak: 'Markup leaks', missing: 'Missing captures', unsupported: 'Unsupported cases',
   blocked: 'Blocked sources', expected: 'Expected errors', uncompared: 'GOLDEN unavailable'};
@@ -283,14 +285,19 @@ export function tabCandidates(catalog, tab, { golden = false } = {}) {
   const raw = catalog.sources.candidates.filter((item) => item.mode === mode || (tab.id === 'tab-toolcalling-batch' && item.mode === 'batch-on-stream'));
   const unique = new Map();
   for (const source of raw) {
-    if (typeof source.version !== 'string' || !unifiedCaptureVersionPattern.test(source.version)) throw new Error(`invalid capture version: ${source.version}`);
+    const native = isNativeLatest(source.source, source.implementation);
+    if (native ? source.version !== NATIVE_LATEST : typeof source.version !== 'string' || !unifiedCaptureVersionPattern.test(source.version)) throw new Error(`invalid capture version: ${source.version}`);
     const version = policy.fold_patch_suffix ? source.version.replace(/\.patch\d+$/, '') : source.version;
     const identity = `${source.implementation}@${source.mode}@${version}`;
     if (!unique.has(identity)) unique.set(identity, { ...source, id: identity, version });
   }
   const recordedSources = [...unique.values()];
   const compare = mode === 'unified' ? compareVersions : compareLegacyVersions;
-  const latest = (implementation, dataMode = mode) => recordedSources.filter((item) => item.implementation === implementation && item.mode === dataMode).sort((a, b) => compare(b.version, a.version))[0];
+  const latest = (implementation, dataMode = mode) => {
+    const matching = recordedSources.filter(item => item.implementation === implementation && item.mode === dataMode);
+    return matching.find(item => isNativeLatest(item.source, item.implementation))
+      || matching.sort((a, b) => compare(b.version, a.version))[0];
+  };
   // Only the public Unified selector narrows family-local current evidence.
   const selectedSources = mode === 'unified' && catalog.capture_generation?.mode === 'latest'
     ? recordedSources.filter(source => source.id === latest(source.implementation, source.mode).id)
@@ -300,9 +307,9 @@ export function tabCandidates(catalog, tab, { golden = false } = {}) {
     source,
     control: { key, implementation: source.implementation, impl: source.engine || metadata.unified_capture_policy?.[source.implementation]?.engine || metadata.implementations.find((item) => item.key === source.implementation)?.engine || source.implementation,
       label, label_html: mode === 'unified' ? label : candidateLabelHtml(label), default_bucket: bucket,
-      version: source.version, parse_mode: mode === 'unified' ? (source.capture_mode || metadata.unified_capture_policy?.[source.implementation]?.mode || 'stream') : /\([^)]*stream/.test(label) ? 'stream' : /\([^)]*batch/.test(label) ? 'batch' : null,
+      version: isNativeLatest(source.source, source.implementation) ? null : source.version, parse_mode: mode === 'unified' ? (source.capture_mode || metadata.unified_capture_policy?.[source.implementation]?.mode || 'stream') : /\([^)]*stream/.test(label) ? 'stream' : /\([^)]*batch/.test(label) ? 'batch' : null,
       language: source.language || metadata.unified_capture_policy?.[source.implementation]?.language || null,
-      release_choice: source.release_choice,
+      release_choice: isNativeLatest(source.source, source.implementation) ? 'Latest' : source.release_choice,
       identities: source.family_versions ? raw.filter(item => item.implementation === source.implementation
         && (source.release_choice === 'Latest' ? Object.values(source.family_versions).includes(item.version) : item.version.split('.')[0] === source.release_choice.split('.')[0]))
         .map(item => `${item.implementation}@${item.version}`) : [],
@@ -318,6 +325,10 @@ export function tabCandidates(catalog, tab, { golden = false } = {}) {
     if (!reference) throw new Error('Unified reference history missing');
     const implementationOrder = [...new Set([...policy.implementation_order, ...sources.map(item => item.implementation)])];
     const labelFor = source => {
+      if (isNativeLatest(source.source, source.implementation)) {
+        const version = metadata.dynamo_v2_producer?.crate_version;
+        return version ? `${NATIVE_LATEST} (${version})` : NATIVE_LATEST;
+      }
       const capture = metadata.unified_capture_policy?.[source.implementation] || {};
       const producer = metadata.implementations.find(item => item.key === capture.producer);
       const engine = capture.engine || source.engine;
@@ -355,9 +366,10 @@ export function sourceCapturesFamily(source, family, { nativeOnly = true } = {})
 }
 
 export function unifiedDisplayFamilyPredicate(catalog, descriptors = []) {
-  const current = (catalog.sources.candidates || descriptors.map(item => item.source))
-    .filter(source => source.implementation === 'dynamo_v2' && (!source.mode || source.mode === 'unified'))
-    .sort((left, right) => compareVersions(right.version, left.version))[0];
+  const captures = (catalog.sources.candidates || descriptors.map(item => item.source))
+    .filter(source => source.implementation === 'dynamo_v2' && (!source.mode || source.mode === 'unified'));
+  const current = captures.find(source => isNativeLatest(source.source, source.implementation))
+    || captures.sort((left, right) => compareVersions(right.version, left.version))[0];
   // Current native eligibility bounds the table's families. Historical Combined
   // observations remain displayable without claiming a native route for that release.
   return (source, family) => sourceCapturesFamily(source, family, { nativeOnly: false })

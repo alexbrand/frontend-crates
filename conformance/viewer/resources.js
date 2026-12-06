@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
-import { expandFamily, expandSnapshot } from './normalization.js';
+import { expandFamily, expandSnapshot, isNativeLatest, NATIVE_LATEST, validateNativeContext } from './normalization.js';
 import { sha256, createWorkerParser, validateResource, resourceMetrics } from './data.js';
 import { canonicalJson, sameValue, getField, hasField, setField, deleteField, mergeMappings, mappingEntries, isMapping } from './values.js';
 import { familyCaptureSource, compareVersions, provenanceReleaseVersion, unifiedCaptureVersionPattern, selectedUnifiedFamilies, unifiedDisplayFamilyPredicate, selectedUnifiedSnapshot } from './model.js';
@@ -201,8 +201,15 @@ async function validateExecutionProof(proof, inputDocument, provenance, implemen
   if (!sameValue(proof.requests, expected)) throw new Error(`${where} execution proof request membership mismatch`);
 }
 
-export async function validateUnifiedSnapshot(snapshot, inputDocument, resource) {
+export async function validateUnifiedSnapshot(snapshot, inputDocument, resource, splitScenarios = []) {
   const { path, implementation, version } = resource;
+  if (isNativeLatest(path, implementation)) {
+    keys(snapshot, ['schema_version', 'document', 'records'], ['schema_version', 'document', 'records'], path);
+    if (snapshot.schema_version !== 2n && snapshot.schema_version !== 2
+        || !sameValue(snapshot.document, { mode: 'unified' })) throw new Error(`${path} invalid native Latest snapshot`);
+    await validateNativeRecords(snapshot.records, inputDocument, resource, splitScenarios);
+    return snapshot;
+  }
   const fields = ['schema_version', 'provenance', 'document', 'records'];
   keys(snapshot, fields, [...fields, 'execution_proof', 'historical_evidence', 'capture_selection'], path);
   if (snapshot.schema_version !== 2n && snapshot.schema_version !== 2) throw new Error(`${path} invalid Unified snapshot schema`);
@@ -451,9 +458,72 @@ async function validateCapturePayload(document, inputDocument, resource) {
   return document;
 }
 
+function nativeResource(resource, family) {
+  return resource.kind === 'native-latest' && resource.version === NATIVE_LATEST
+    && resource.family === family && isNativeLatest(resource.path, resource.implementation)
+    && resource.path.startsWith(`conformance/fixtures-unified-v2/families/${family}/`)
+    && resource.path.split('/').length === 5
+    && ['archive', 'dataset', 'dataset_root', 'execution', 'source_path'].every(key => !Object.hasOwn(resource, key));
+}
+
+function selectUnifiedFile(resources, family, implementation, version) {
+  if (version === NATIVE_LATEST) {
+    return resources.find(item => item.implementation === implementation && nativeResource(item, family));
+  }
+  return resources.filter(item => item.kind === 'history' && item.family === family
+      && item.implementation === implementation && compareVersions(item.version, version) <= 0)
+    .sort((left, right) => compareVersions(right.version, left.version))[0];
+}
+
+async function validateNativeRecords(records, inputDocument, source, splitScenarios) {
+  const { path, family } = source;
+  if (!nativeResource(source, family)) throw new Error(`${path} invalid native Latest source`);
+  stringMapping(records, path);
+  const expected = Object.entries(inputDocument.cases).filter(([, input]) =>
+    input.lifecycle === 'active' && !splitScenarios.includes(input.scenario));
+  if (expected.length !== Object.keys(records).length) throw new Error(`${path} incomplete native Latest case coverage`);
+  const changes = Object.create(null);
+  for (const [id, input] of expected) {
+    const where = `${path}:${id}`;
+    const record = records[id];
+    keys(record, ['member', 'value'], ['member', 'value'], where);
+    if (record.member !== path) throw new Error(`${where} invalid native Latest member`);
+    const { value } = record;
+    keys(value, ['case_key', 'stimulus', 'observation', 'document'], ['case_key', 'stimulus', 'observation', 'document'], where);
+    keys(value.stimulus, ['inline', 'semantic_sha256'], ['inline', 'semantic_sha256'], where);
+    if (value.case_key !== input.display_id || !sameValue(value.stimulus.inline, input.request)
+        || typeof value.stimulus.semantic_sha256 !== 'string') throw new Error(`${where} native Latest request differs from authored case`);
+    validateNativeContext(value.document);
+    changes[id] = { case_key: value.case_key, stimulus: value.stimulus, observation: value.observation };
+    const output = getField(value.observation, 'value');
+    if (output !== undefined) {
+      const schedule = input.request.chunks;
+      const finish = sameValue(schedule.at(-1), { delta_text: '‹finish›' })
+        && schedule.slice(0, -1).map(chunk => getField(chunk, 'delta_text') || '').join('') === input.request.input;
+      const chunks = getField(output, 'chunks');
+      if (!Array.isArray(getField(output, 'assembled')) || !Array.isArray(chunks)
+          || chunks.length !== schedule.length + Number(!finish)) throw new Error(`${where} incomplete native Latest chunk output`);
+      for (const chunk of chunks) {
+        keys(chunk, ['expected'], ['expected'], where);
+        if (!Array.isArray(chunk.expected)) throw new Error(`${where} invalid native Latest chunk`);
+      }
+    } else {
+      const failure = getField(value.observation, 'error') ?? getField(value.observation, 'unavailable');
+      keys(failure, ['code'], ['code', 'detail', 'message'], where);
+    }
+  }
+  await validateChanges(changes, inputDocument, path);
+  return records;
+}
+
 const originalSourcesByPath = new WeakMap();
 
-export async function validateResolvedUnified(records, inputDocument, resource, originals) {
+export async function validateResolvedUnified(records, inputDocument, resource, originals, splitScenarios = []) {
+  if (resource.version === NATIVE_LATEST) {
+    const source = selectUnifiedFile(originals, resource.family, resource.implementation, resource.version);
+    if (!source || resource.record_contract !== 'stream') throw new Error(`${resource.path} missing native Latest source`);
+    return validateNativeRecords(records, inputDocument, source, splitScenarios);
+  }
   validateCaptureVersion(resource);
   stringMapping(records, resource.path);
   let sourceByPath = originalSourcesByPath.get(originals);
@@ -558,7 +628,11 @@ export class FixtureResources {
     const latestVersions = new Map();
     for (const capture of embeddedCatalog?.capture_generation?.current || []) {
       const prior = latestVersions.get(capture.implementation);
-      if (!prior || compareVersions(capture.version, prior) > 0) latestVersions.set(capture.implementation, capture.version);
+      if (isNativeLatest(capture.source, capture.implementation)) {
+        latestVersions.set(capture.implementation, NATIVE_LATEST);
+      } else if (prior !== NATIVE_LATEST && (!prior || compareVersions(capture.version, prior) > 0)) {
+        latestVersions.set(capture.implementation, capture.version);
+      }
     }
     this.embeddedIdentities = new Set([...latestVersions].map(([implementation, version]) => `${implementation}@${version}`));
   }
@@ -610,11 +684,8 @@ export class FixtureResources {
           histories.set(packed.path, packed);
           continue;
         }
-        const selected = this.catalog.sources.unified
-          .filter(resource => resource.kind === 'history' && resource.family === family
-            && resource.implementation === descriptor.source.implementation
-            && compareVersions(resource.version, descriptor.source.version) <= 0)
-          .sort((left, right) => compareVersions(right.version, left.version))[0];
+        const selected = selectUnifiedFile(this.catalog.sources.unified, family,
+          descriptor.source.implementation, descriptor.source.version);
         if (selected) histories.set(selected.path, selected);
       }
     }
@@ -691,6 +762,7 @@ export class FixtureResources {
         && item.family === family) };
     const { sourceResource: input, ...inputResult } = inputs;
     inputDocument = inputResult.value;
+    const splitScenarios = this.catalog.metadata?.unified_presentation?.v1_split_scenarios || [];
     if (input.format === 'typed-json-v1') {
       const resource = this.catalog.sources.unified.find(item => item.kind === 'resolved-capture'
         && item.implementation === implementation && item.version === version
@@ -702,18 +774,18 @@ export class FixtureResources {
       if (!familyRecords) return { inputs: inputResult, records: new Map() };
       const familyResource = Array.isArray(resource.families) ? { ...resource, family } : resource;
       const validationStart = performance.now();
-      await validateResolvedUnified(familyRecords, inputDocument, familyResource, this.catalog.sources.original_unified || []);
+      await validateResolvedUnified(familyRecords, inputDocument, familyResource, this.catalog.sources.original_unified || [], splitScenarios);
       resourceMetrics.validation += performance.now() - validationStart;
       return { inputs: inputResult, records: new Map(Object.entries(structuredClone(familyRecords))) };
     }
     const captureMode = this.catalog.metadata.unified_capture_policy?.[implementation]?.mode;
     if (!captureMode) throw new Error(`Unified capture mode missing for ${implementation}`);
-    const file = this.catalog.sources.unified
-      .filter(item => item.kind === 'history' && item.family === family && item.implementation === implementation
-        && compareVersions(item.version, version) <= 0)
-      .sort((left, right) => compareVersions(right.version, left.version))[0];
+    const file = selectUnifiedFile(this.catalog.sources.unified, family, implementation, version);
     if (!file) return { inputs: inputResult, records: new Map() };
     const capture = await this.unifiedCapture(file, inputDocument, input);
+    if (isNativeLatest(file.path, file.implementation)) {
+      return { inputs: inputResult, records: new Map(Object.entries(capture.document.records)) };
+    }
     await validateResolvedUnified(capture.document.records, inputDocument, { ...file, record_contract: captureMode },
       this.catalog.sources.original_unified || this.catalog.sources.unified);
     return { inputs: inputResult, records: validateResolvedRecordContracts(
@@ -725,8 +797,9 @@ export class FixtureResources {
     return cachedTask(this.captures, identity, async () => {
       const parsed = await this.yaml(file, null, true);
       const authored = (await this.yaml(input, null, true)).value;
-      const expanded = await expandSnapshot(parsed.value, authored);
-      const document = await validateUnifiedSnapshot(expanded, inputDocument, file);
+      const expanded = await expandSnapshot(parsed.value, authored, file);
+      const document = await validateUnifiedSnapshot(expanded, inputDocument, file,
+        this.catalog.metadata?.unified_presentation?.v1_split_scenarios || []);
       return { ...file, document, bytes: parsed.sourceBytes };
     });
   }

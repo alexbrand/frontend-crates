@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
+import { isNativeLatest } from './normalization.js';
 import { familyCaptureSource, escapeHtml, captureStatusLabels, tabCandidates, selectedUnifiedFamilies, unifiedDisplayFamilyPredicate, unifiedEvents, unifiedChunkDeltas, classifyUnified, canonicalUnifiedEvents, equivalenceEntries, rankUnifiedColumns, validateCaseColumns, caseSchemas, compareVersions } from './model.js';
 import { isMapping, hasField, getField, compareText, mappingEntries, mergeMappings, deleteField, sameValue } from './values.js';
 import { materializeUnifiedRecord, canonicalUnifiedLabel } from './resources.js';
@@ -56,6 +57,7 @@ const missingCapture = { unavailable: 'Output not yet captured', unavailable_cod
 function captureParserRoute({ source, control }, family, metadata, recorded) {
   if (source.implementation !== 'dynamo_v2') return control.parse_mode;
   if (recorded) return recorded;
+  if (isNativeLatest(source.source, source.implementation)) return 'unified';
   const since = metadata.unified_presentation.parser_generations[family]?.native_unified_since;
   if (since) return compareVersions(source.version, since) < 0 ? 'split' : 'unified';
   return source.native_unified_families?.includes(family) ? 'unified' : null;

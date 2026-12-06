@@ -2,6 +2,33 @@
 // SPDX-License-Identifier: Apache-2.0
 import { test } from 'node:test';
 
+await test('versionless Dynamo Latest stays outside release ordering', async () => {
+  const { default: assert } = await import('node:assert/strict');
+  const { tabCandidates } = await import('./model.js');
+  const catalog = {
+    capture_generation: { mode: 'history' },
+    metadata: {
+      selection_policy: { unified: { reference: 'dynamo_v2', implementation_order: ['dynamo_v2'], historical_control_aliases: {}, golden_bucket: 'B' } },
+      dynamo_v2_producer: { crate_version: '0.90.8' },
+      implementations: [], unified_capture_policy: {},
+    },
+    sources: { candidates: [
+      { implementation: 'dynamo_v2', mode: 'unified', version: '0.91.0' },
+      { implementation: 'dynamo_v2', mode: 'unified', version: 'main', source: 'conformance/fixtures-unified-v2/families/qwen3/dynamo_v2.yaml' },
+    ] },
+  };
+  const tab = { mode: 'unified' };
+  const controls = () => tabCandidates(catalog, tab).map(item => item.control);
+  assert.deepEqual(controls().map(item => item.key), ['dynamo', 'golden', 'dynamo@0.91.0']);
+  assert.equal(controls()[0].label, 'main (0.90.8)');
+  assert.equal(controls()[0].release_choice, 'Latest');
+  assert.equal(controls()[0].version, null);
+  delete catalog.metadata.dynamo_v2_producer;
+  assert.equal(controls()[0].label, 'main');
+  catalog.sources.candidates[1].source = 'conformance/fixtures-unified-v2/families/qwen3/dynamo_v2-main.yaml';
+  assert.throws(controls, /invalid capture version/);
+});
+
 await test('latest and history selectors accept only version numbers', async () => {
   const { default: assert } = await import('node:assert/strict');
   const { tabCandidates } = await import('./model.js');

@@ -5,6 +5,7 @@
 use crate::{
     codec::sha256,
     history::{Capture, History, Release, expand_execution_bounded, fields, source_reference},
+    normalization::{NATIVE_LATEST, is_native_latest},
     yaml::{self, Node},
 };
 use anyhow::{Context, Result, ensure};
@@ -31,6 +32,18 @@ pub const MAX_ARCHIVE_EXTENSION_BYTES: u64 = 64 * 1024;
 pub const MAX_ARCHIVE_MEMBERS: usize = 4096;
 pub const MAX_ARCHIVE_MEMBER_PATH_BYTES: usize = 1024;
 pub const ARCHIVE_INVENTORY_RESERVATION_BYTES: u64 = 16 * 1024 * 1024;
+
+pub fn capture_identity(file: &str) -> Result<(&str, &str, &str)> {
+    if is_native_latest(file, "dynamo_v2") {
+        return Ok(("dynamo_v2", NATIVE_LATEST, "native-latest"));
+    }
+    let (implementation, version) = file
+        .strip_suffix(".yaml")
+        .and_then(|stem| stem.split_once('-'))
+        .context("invalid capture identity")?;
+    Release::parse(version)?;
+    Ok((implementation, version, "history"))
+}
 
 pub fn archive_reservation_bytes(archive: u64, member: u64) -> Result<u64> {
     archive
@@ -1769,6 +1782,124 @@ pub fn resolved_snapshot<'a>(
         version,
         Some(records),
     )?;
+    Ok(records)
+}
+
+pub(crate) fn native_latest_path(resource: &Value) -> Option<&str> {
+    let path = resource["path"].as_str()?;
+    let family = resource["family"].as_str()?;
+    let member = path.strip_prefix(STORE)?.strip_prefix("/families/")?;
+    let (directory, file) = member.split_once('/')?;
+    (directory == family
+        && !file.contains('/')
+        && resource["kind"] == "native-latest"
+        && resource["version"] == NATIVE_LATEST
+        && is_native_latest(path, resource["implementation"].as_str()?)
+        && [
+            "archive",
+            "dataset",
+            "dataset_root",
+            "execution",
+            "source_path",
+        ]
+        .into_iter()
+        .all(|key| resource.get(key).is_none()))
+    .then_some(path)
+}
+
+pub(crate) fn native_latest_records<'a>(
+    snapshot: &'a Node,
+    authored: &Node,
+    path: &str,
+    metadata: &Value,
+) -> Result<&'a Node> {
+    fields(snapshot, &["schema_version", "document", "records"], &[])?;
+    ensure!(
+        snapshot.field("schema_version")? == &Node::Int(2.into()),
+        "invalid native Latest schema"
+    );
+    let document = snapshot.field("document")?;
+    fields(document, &["mode"], &[])?;
+    ensure!(
+        document.field("mode")?.string()? == "unified",
+        "invalid native Latest mode"
+    );
+    let split = metadata["unified_presentation"]["v1_split_scenarios"]
+        .as_array()
+        .context("missing split scenario policy")?;
+    let records = snapshot.field("records")?;
+    let mut expected = 0;
+    for (case_id, case) in authored.field("cases")?.mapping()? {
+        if case.field("lifecycle")?.string()? != "active"
+            || split.iter().any(|scenario| {
+                scenario.as_str() == case.get("scenario").and_then(|v| v.string().ok())
+            })
+        {
+            continue;
+        }
+        expected += 1;
+        let case_id = case_id.string()?;
+        let wrapped = records
+            .field(case_id)
+            .with_context(|| format!("{path} missing active native case {case_id}"))?;
+        fields(wrapped, &["member", "value"], &[])?;
+        ensure!(
+            wrapped.field("member")?.string()? == path,
+            "invalid native Latest member"
+        );
+        let value = wrapped.field("value")?;
+        fields(
+            value,
+            &["case_key", "stimulus", "observation", "document"],
+            &[],
+        )?;
+        let bound = value.field("stimulus")?;
+        let request = case.field("request")?;
+        fields(bound, &["inline", "semantic_sha256"], &[])?;
+        ensure!(
+            value
+                .field("case_key")?
+                .equivalent(case.field("display_id")?)
+                && bound.field("inline")?.equivalent(request)
+                && bound.field("semantic_sha256")?.string()? == request_digest(request)?,
+            "{path}:{case_id} native Latest request differs from authored case"
+        );
+        crate::normalization::native_context(value.field("document")?)
+            .with_context(|| format!("{path}:{case_id}"))?;
+        let observed = value.field("observation")?;
+        observation(observed)?;
+        if let Some(output) = observed.get("value") {
+            output.field("assembled")?.array()?;
+            let chunks = output.field("chunks")?.array()?;
+            let schedule = request.field("chunks")?.array()?;
+            let has_finish = if let Some((last, prefix)) = schedule.split_last() {
+                last.mapping()?.len() == 1
+                    && last.get("delta_text").and_then(|v| v.string().ok()) == Some("‹finish›")
+                    && prefix
+                        .iter()
+                        .filter_map(|chunk| chunk.get("delta_text").and_then(|v| v.string().ok()))
+                        .collect::<String>()
+                        == request.field("input")?.string()?
+            } else {
+                false
+            };
+            ensure!(
+                chunks.len() == schedule.len() + usize::from(!has_finish),
+                "{path}:{case_id} incomplete native Latest chunk output"
+            );
+            for chunk in chunks {
+                fields(chunk, &["expected"], &[])?;
+                chunk.field("expected")?.array()?;
+            }
+        } else {
+            let (_, payload) = &observed.mapping()?[0];
+            fields(payload, &["code"], &["detail", "message"])?;
+        }
+    }
+    ensure!(
+        records.mapping()?.len() == expected,
+        "{path} contains non-native cases"
+    );
     Ok(records)
 }
 

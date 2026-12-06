@@ -5,6 +5,7 @@
 use crate::{
     codec::{self, json_bytes, sha256},
     history::Release,
+    normalization::{NATIVE_LATEST, is_native_latest},
     pipeline,
     resources::{MemoryBudget, Reservation},
     source,
@@ -51,6 +52,7 @@ fn recent_captures(catalog: &Value) -> Result<BTreeSet<(String, String)>> {
             .collect();
     }
     let mut implementations = BTreeMap::<String, Vec<(Release, String)>>::new();
+    let mut native = BTreeSet::new();
     for candidate in catalog["sources"]["candidates"]
         .as_array()
         .context("missing candidates")?
@@ -61,13 +63,24 @@ fn recent_captures(catalog: &Value) -> Result<BTreeSet<(String, String)>> {
             .as_str()
             .context("missing implementation")?;
         let version = candidate["version"].as_str().context("missing version")?;
+        if is_native_latest(candidate["source"].as_str().unwrap_or(""), implementation) {
+            ensure!(version == NATIVE_LATEST, "invalid native Latest identity");
+            native.insert(implementation.to_string());
+            continue;
+        }
         implementations
             .entry(implementation.into())
             .or_default()
             .push((Release::parse(version)?, version.into()));
     }
     let mut selected = BTreeSet::new();
+    for implementation in &native {
+        selected.insert((implementation.clone(), NATIVE_LATEST.into()));
+    }
     for (implementation, mut versions) in implementations {
+        if native.contains(&implementation) {
+            continue;
+        }
         versions.sort_by(|a, b| b.0.cmp(&a.0));
         versions.dedup_by(|a, b| a.1 == b.1);
         selected.extend(
@@ -222,27 +235,35 @@ pub fn assemble(
     let reference = catalog["metadata"]["selection_policy"]["unified"]["reference"]
         .as_str()
         .unwrap_or("");
-    let selected = catalog["sources"]["candidates"]
+    let candidates = catalog["sources"]["candidates"]
         .as_array()
-        .context("missing candidates")?
+        .context("missing candidates")?;
+    let candidates = candidates
         .iter()
-        .filter(|c| c["implementation"] == reference)
-        .map(|c| {
-            Ok((
-                Release::parse(c["version"].as_str().context("missing version")?)?,
-                c,
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .max_by(|a, b| a.0.cmp(&b.0));
+        .filter(|candidate| candidate["implementation"] == reference);
+    let selected = if let Some(native) = candidates
+        .clone()
+        .find(|candidate| is_native_latest(candidate["source"].as_str().unwrap_or(""), reference))
+    {
+        Some(native)
+    } else {
+        candidates
+            .map(|candidate| {
+                Ok((
+                    Release::parse(candidate["version"].as_str().context("missing version")?)?,
+                    candidate,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .max_by(|a, b| a.0.cmp(&b.0))
+            .map(|(_, candidate)| candidate)
+    };
     let default_version = selected
-        .as_ref()
-        .and_then(|(_, c)| c["version"].as_str())
+        .and_then(|candidate| candidate["version"].as_str())
         .unwrap_or("");
     let default_families: BTreeSet<String> = selected
-        .as_ref()
-        .map(|(_, c)| {
+        .map(|c| {
             let key = if reference == "dynamo_v2" {
                 "native_unified_families"
             } else {
@@ -397,10 +418,15 @@ pub fn assemble(
     // The reader only needs these identities to validate resolved record members.
     catalog["sources"]["original_unified"] = json!(originals.iter()
         .chain(original["sources"]["lineage"].as_array().into_iter().flatten())
-        .filter(|r| r["kind"] == "history").map(|r| json!({"path":r["path"],"kind":r["kind"],"family":r["family"],"implementation":r["implementation"],"version":r["version"]})).collect::<Vec<_>>());
+        .filter(|r| r["kind"] == "history" || source::native_latest_path(r).is_some()).map(|r| json!({"path":r["path"],"kind":r["kind"],"family":r["family"],"implementation":r["implementation"],"version":r["version"]})).collect::<Vec<_>>());
     for candidate in catalog["sources"]["candidates"].as_array_mut().unwrap() {
         candidate.as_object_mut().unwrap().remove("sources");
-        candidate.as_object_mut().unwrap().remove("source");
+        if !is_native_latest(
+            candidate["source"].as_str().unwrap_or(""),
+            candidate["implementation"].as_str().unwrap_or(""),
+        ) {
+            candidate.as_object_mut().unwrap().remove("source");
+        }
     }
     catalog["sources"]["unified"] = json!(resources);
     catalog["transport"] = json!({"schema":2,"raw_buckets":lookup});

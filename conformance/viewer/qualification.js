@@ -9,7 +9,7 @@ import { resolve, dirname } from 'node:path';
 import { createNodeResourceStore } from './data.js';
 import { initializeDevelopmentParser } from './yaml_data.js';
 initializeDevelopmentParser();
-import { expandFamily, expandSnapshot, isNormalized } from './normalization.js';
+import { expandFamily, expandSnapshot, isNormalized, isNativeLatest, NATIVE_LATEST } from './normalization.js';
 import { FixtureResources } from './resources.js';
 import { buildTab, pageMetadata } from './presentation.js';
 import { familyCaptureSource, selectedCellOutcome, selectedUnifiedFamilies, tabCandidates } from './model.js';
@@ -264,7 +264,7 @@ const { sourceCapturesFamily } = await import('./model.js');
 const { compareVersions, resolveUnifiedSeries } = await import('./model.js');
 const { sameValue } = await import('./values.js');
 const { mappingEntries, deleteField, getField, hasField, setField } = await import('./values.js');
-const { boundOracleRecord, sourceReference, validateResolvedUnified, validateUnifiedCapture, validateUnifiedInputs } = await import('./resources.js');
+const { boundOracleRecord, sourceReference, validateResolvedUnified, validateUnifiedCapture, validateUnifiedInputs, validateUnifiedSnapshot } = await import('./resources.js');
 
 
 initializeDevelopmentParser();
@@ -274,6 +274,7 @@ const [root, site, catalogPath, selectionPath] = args.slice(2);
 const selectedPaths = selectionPath ? new Set(JSON.parse(readFileSync(selectionPath, 'utf8'))) : null;
 const catalog = JSON.parse(readFileSync(catalogPath, 'utf8'));
 const originals = catalog.proof_original_unified;
+const splitScenarios = catalog.metadata.unified_presentation?.v1_split_scenarios || [];
 assert(Array.isArray(originals), 'proof requires source catalog descriptors');
 const originalCatalog = { ...catalog, sources: { ...catalog.sources, unified: originals } };
 const sourceStore = await createNodeResourceStore(root, { allowSourceFiles: true });
@@ -313,9 +314,11 @@ async function readOracleCapture(reader, file, input) {
     const authoredResource = originals.find(item => item.path === inputPath && item.kind === 'inputs-and-golden');
     assert(authoredResource, `normalized request library not indexed: ${inputPath}`);
     const authored = await reader.yaml(authoredResource, null, true);
-    value = await expandSnapshot(value, authored.value);
+    value = await expandSnapshot(value, authored.value, file);
   }
-  const document = await validateUnifiedCapture(value, input, file, execution);
+  const document = isNativeLatest(file.path, file.implementation)
+    ? await validateUnifiedSnapshot(value, input, file, splitScenarios)
+    : await validateUnifiedCapture(value, input, file, execution);
   return { ...file, document, bytes: parsed.sourceBytes };
 }
 const authoredFamilies = new Set(originals.filter(item => item.kind === 'inputs-and-golden').map(item => item.family));
@@ -338,6 +341,8 @@ for (const inputResource of inputResources) {
 
 const histories = new Map();
 const earliestVersions = new Map();
+const nativeSources = new Map(originals.filter(item => isNativeLatest(item.path, item.implementation))
+  .map(item => [item.family, item]));
 for (const resource of originals.filter(item => item.kind === 'history')) {
   const key = `${resource.family}\0${resource.implementation}`;
   if (!histories.has(key)) histories.set(key, []);
@@ -349,7 +354,9 @@ const selectionIdentity = (implementation, version, family) => JSON.stringify([i
 for (const candidate of catalog.sources.candidates.filter(item => item.mode === 'unified')) {
   for (const family of authoredFamilies) {
     const earliest = earliestVersions.get(`${family}\0${candidate.implementation}`);
-    if (sourceCapturesFamily(candidate, family, { nativeOnly: false }) && earliest && compareVersions(earliest, candidate.version) <= 0) {
+    const covered = isNativeLatest(candidate.source, candidate.implementation)
+      ? nativeSources.has(family) : earliest && compareVersions(earliest, candidate.version) <= 0;
+    if (sourceCapturesFamily(candidate, family, { nativeOnly: false }) && covered) {
       expectedSelections.add(selectionIdentity(candidate.implementation, candidate.version, family));
     }
   }
@@ -362,8 +369,9 @@ for (const resource of catalog.sources.unified.filter(item => item.kind === 'res
     assert(!publishedSelections.has(identity), `duplicate published capture selection: ${identity}`);
     publishedSelections.add(identity);
   }
-  if (!implementations.has(resource.implementation)) implementations.set(resource.implementation, []);
-  implementations.get(resource.implementation).push(resource);
+  const group = resource.version === NATIVE_LATEST ? NATIVE_LATEST : resource.implementation;
+  if (!implementations.has(group)) implementations.set(group, []);
+  implementations.get(group).push(resource);
 }
 const missingSelections = [...expectedSelections].filter(identity => !publishedSelections.has(identity));
 const extraSelections = [...publishedSelections].filter(identity => !expectedSelections.has(identity));
@@ -375,7 +383,24 @@ if (selectedPaths) {
   for (const path of selectedPaths) assert(known.has(path), `unknown selected capture: ${path}`);
 }
 console.log(`parity selection: ${JSON.stringify(selectedPaths ? [...selectedPaths].sort() : catalog.sources.unified.filter(item => item.kind === 'resolved-capture').map(item => item.path).sort())}`);
-for (const [implementation, assigned] of implementations) {
+async function compareResolved(resource, family, snapshot, resolved, context) {
+  await validateResolvedUnified(snapshot, context.input, { ...resource, family }, catalog.sources.original_unified || originals, splitScenarios);
+  assert.equal(resolved.size, Object.keys(snapshot).length, `record count differs: ${resource.capture_identity}:${family}`);
+  for (const [caseId, value] of resolved) {
+    const expected = boundOracleRecord(value.value, getField(context.input.cases, caseId));
+    assert(sameValue(expected, snapshot[caseId].value), `resolved record differs: ${resource.capture_identity}:${family}:${caseId}`);
+    assert.equal(value.member, snapshot[caseId].member, `resolved source differs: ${resource.capture_identity}:${caseId}`);
+    if (context.originByCase) {
+      assert.equal(context.originByCase.get(caseId), snapshot[caseId].member, `source identity differs: ${resource.capture_identity}:${caseId}`);
+      assert.deepEqual(value.sourceBytes, context.byPath.get(snapshot[caseId].member)?.bytes, `source bytes differ: ${resource.capture_identity}:${caseId}`);
+    }
+    recordCount += 1;
+  }
+  snapshotCount += 1;
+}
+for (const [group, assigned] of implementations) {
+  const native = group === NATIVE_LATEST;
+  const implementation = assigned[0].implementation;
   // Release expanded YAML and receipt caches before the next implementation.
   const reader = new FixtureResources(originalCatalog, sourceStore);
   const families = new Map();
@@ -383,7 +408,7 @@ for (const [implementation, assigned] of implementations) {
   const allResources = [...resources];
   if (selectedPaths) resources = resources.filter(item => selectedPaths.has(item.path));
   if (!resources.length) continue;
-  resources.sort((left, right) => compareVersions(left.version, right.version));
+  if (!native) resources.sort((left, right) => compareVersions(left.version, right.version));
   for (const resource of resources) {
     // A bundle is decoded once, compared for every family, then released.
     const bundle = await readSnapshot(resource);
@@ -391,6 +416,15 @@ for (const [implementation, assigned] of implementations) {
     retainedCaptureBundles += 1;
     peakRetainedCaptureBundles = Math.max(peakRetainedCaptureBundles, retainedCaptureBundles);
     for (const family of resource.families || [resource.family]) {
+      const snapshot = resource.families ? bundle[family] : bundle;
+      if (native) {
+        const { value: input } = await reader.unifiedInputs(family);
+        const file = nativeSources.get(family);
+        const capture = await readOracleCapture(reader, file, input);
+        await compareResolved(resource, family, snapshot, new Map(Object.entries(capture.document.records)), { input });
+        reader.documents.clear();
+        continue;
+      }
       if (!families.has(family)) {
         const { value: input, sourceResource: originalInput } = await reader.unifiedInputs(family);
         const descriptors = [...(histories.get(`${family}\0${implementation}`) || [])]
@@ -443,20 +477,7 @@ for (const [implementation, assigned] of implementations) {
         }
       }
       assert(context.originIndex, `no YAML history for ${resource.capture_identity}`);
-      const snapshot = resource.families ? bundle[family] : bundle;
-      await validateResolvedUnified(snapshot, context.input, { ...resource, family }, catalog.sources.original_unified || originals);
-      assert.equal(resolved.size, Object.keys(snapshot).length, `record count differs: ${resource.capture_identity}:${family}`);
-      for (const [caseId, value] of resolved) {
-        const expected = boundOracleRecord(value.value, getField(context.input.cases, caseId));
-        assert(sameValue(expected, snapshot[caseId].value), `resolved record differs: ${resource.capture_identity}:${family}:${caseId}`);
-        assert.equal(value.member, snapshot[caseId].member, `resolved source differs: ${resource.capture_identity}:${caseId}`);
-        if (!context.complete) {
-          assert.equal(context.originByCase.get(caseId), snapshot[caseId].member, `source identity differs: ${resource.capture_identity}:${caseId}`);
-          assert.deepEqual(value.sourceBytes, context.byPath.get(snapshot[caseId].member)?.bytes, `source bytes differ: ${resource.capture_identity}:${caseId}`);
-        }
-        recordCount += 1;
-      }
-      snapshotCount += 1;
+      await compareResolved(resource, family, snapshot, resolved, context);
     }
     peakHeapBytes = Math.max(peakHeapBytes, process.memoryUsage().heapUsed);
     retainedCaptureBundles -= 1;
@@ -542,6 +563,11 @@ function validateTab(tab, loadedKeys = null) {
   const sources = new Map();
   for (const descriptor of descriptors) {
     if (descriptor.source.implementation === 'golden') continue;
+    if (isNativeLatest(descriptor.source.source, descriptor.source.implementation)) {
+      const version = catalog.metadata.dynamo_v2_producer?.crate_version;
+      assert.equal(descriptor.control.label, version ? `${NATIVE_LATEST} (${version})` : NATIVE_LATEST);
+      continue;
+    }
     assert.ok(descriptor.source.version);
     const owner = `${descriptor.source.implementation}@${descriptor.source.mode}`;
     const prior = sources.get(owner);
@@ -838,7 +864,7 @@ async function checkUnifiedBatch(batch) {
       for (const scenario of ['glm_ref_object', 'glm_ref_encoded_targets', 'glm_ref_json_looking_strings', 'glm_ref_scalar_types']) {
         const cell = leafCells(beam).get(scenario);
         assert.equal(cell.cmp[defaultKey].na, 0, `Beam ${scenario}: current capture is measured`);
-        for (const descriptor of batch.filter(item => catalog.capture_generation?.mode !== 'latest' && item.source.implementation === 'dynamo_v2' && compareLegacyVersions(item.source.version, '0.7.29') < 0)) {
+        for (const descriptor of batch.filter(item => catalog.capture_generation?.mode !== 'latest' && item.source.implementation === 'dynamo_v2' && !isNativeLatest(item.source.source, item.source.implementation) && compareLegacyVersions(item.source.version, '0.7.29') < 0)) {
           const comparison = cell.cmp[descriptor.control.key];
           assert.equal(comparison.na, 1, `Beam ${scenario}: ${descriptor.source.version} predates its introduction`);
           assert.equal(selectedCaptureOutcome(cell, descriptor.control.key), 'missing');

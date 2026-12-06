@@ -1177,10 +1177,13 @@ fn compare_committed_dynamo_capture_for_family(
             root.display()
         );
     }
-    // Advancing the parser build does not relabel retained evidence. Compare the
-    // newest recorded snapshot with this build and reject changed live outputs.
-    let capture_dir = common::latest_recorded_capture_dir(root, "dynamo_v2-")
-        .expect("no committed dynamo_v2-<ver> capture dir");
+    let current = root.join(common::UNIFIED_DYNAMO_V2_CURRENT_CAPTURE);
+    let capture_dir = if current.is_dir() {
+        current
+    } else {
+        common::latest_recorded_capture_dir(root, "dynamo_v2-")
+            .expect("no committed Dynamo v2 current capture")
+    };
 
     let input_dirs = shared_overlay_dirs(root, "inputs");
     let native_families: BTreeSet<String> = common::unified_families()

@@ -170,7 +170,7 @@ fn metadata(records: &Node) -> Result<Node> {
 struct Selection {
     implementation: String,
     version: String,
-    release: Release,
+    release: Option<Release>,
     scope: Option<BTreeSet<String>>,
 }
 fn selections(catalog: &Value) -> Result<Vec<Selection>> {
@@ -190,7 +190,18 @@ fn selections(catalog: &Value) -> Result<Vec<Selection>> {
             .as_str()
             .context("missing version")?
             .to_string();
-        let release = Release::parse(&version)?;
+        let native = candidate["source"]
+            .as_str()
+            .is_some_and(|path| crate::normalization::is_native_latest(path, &implementation));
+        let release = if native {
+            ensure!(
+                version == crate::normalization::NATIVE_LATEST,
+                "invalid native Latest identity"
+            );
+            None
+        } else {
+            Some(Release::parse(&version)?)
+        };
         let scope = candidate
             .get("capture_families")
             .map(|scope| {
@@ -343,6 +354,7 @@ pub(crate) fn family_cache_key(
         &json!({"schema":1, "family":family, "sources":dependencies,
         "aliases":catalog["metadata"]["unified_aliases"],
         "policy":catalog["metadata"]["unified_capture_policy"],
+        "split":catalog["metadata"]["unified_presentation"]["v1_split_scenarios"],
         "code":[include_str!("pipeline.rs"), include_str!("source.rs"), include_str!("yaml.rs"),
                 include_str!("history.rs"), include_str!("codec.rs"), include_str!("catalog.rs"),
                 include_str!("conversion_cache.rs"), include_str!("normalization.rs"),
@@ -350,10 +362,16 @@ pub(crate) fn family_cache_key(
     )?))
 }
 
-fn read_family_cache(directory: &Path, key: &str, family: &str, aliases: &Value) -> Option<Value> {
+fn read_family_cache(
+    directory: &Path,
+    key: &str,
+    family: &str,
+    metadata: &Value,
+    resources: &[&Value],
+) -> Option<Value> {
     let payload = crate::conversion_cache::read(directory, key)?;
     let authored = Node::from_typed(&payload["authored"]).ok()?;
-    source::family(&authored, family, aliases).ok()?;
+    source::family(&authored, family, &metadata["unified_aliases"]).ok()?;
     let mut identities = BTreeSet::new();
     for row in payload["snapshots"].as_array()? {
         let implementation = row["implementation"].as_str()?;
@@ -380,7 +398,22 @@ fn read_family_cache(directory: &Path, key: &str, family: &str, aliases: &Value)
         snapshot
             .set("records", Node::from_typed(&records).ok()?)
             .ok()?;
-        source::resolved_snapshot(&snapshot, &authored, family, implementation, version).ok()?;
+        if version == crate::normalization::NATIVE_LATEST {
+            let path = resources
+                .iter()
+                .find_map(|resource| source::native_latest_path(resource))?;
+            if implementation != "dynamo_v2"
+                || row["dataset"]
+                    .as_str()
+                    .is_some_and(|dataset| !dataset.is_empty())
+            {
+                return None;
+            }
+            source::native_latest_records(&snapshot, &authored, path, metadata).ok()?;
+        } else {
+            source::resolved_snapshot(&snapshot, &authored, family, implementation, version)
+                .ok()?;
+        }
     }
     Some(payload)
 }
@@ -406,12 +439,8 @@ pub(crate) fn converted_family(
         reuse,
     } = cache;
     if reuse
-        && let Some(payload) = read_family_cache(
-            directory,
-            key,
-            name,
-            &catalog["metadata"]["unified_aliases"],
-        )
+        && let Some(payload) =
+            read_family_cache(directory, key, name, &catalog["metadata"], resources)
     {
         for resource in family_sources(resources, index)?.values() {
             source::verified(root, resource)?;
@@ -425,11 +454,31 @@ pub(crate) fn converted_family(
         .find(|r| r["kind"] == "inputs-and-golden")
         .context("dataset has no authored family")?;
     let bytes = source::verified(root, input)?;
-    let authored = crate::normalization::family(&yaml::load_str(std::str::from_utf8(&bytes)?)?)?;
+    let raw_authored = yaml::load_str(std::str::from_utf8(&bytes)?)?;
+    let authored = crate::normalization::family(&raw_authored)?;
     source::family(&authored, name, &catalog["metadata"]["unified_aliases"])?;
     let mut implementations = BTreeMap::<String, Vec<&Value>>::new();
     for resource in resources {
-        if let Some(implementation) = resource["implementation"].as_str() {
+        if resource["kind"] == "native-latest" {
+            let path =
+                source::native_latest_path(resource).context("invalid native Latest descriptor")?;
+            let version = crate::normalization::NATIVE_LATEST;
+            let implementation = resource["implementation"].as_str().unwrap();
+            let bytes = source::verified(root, resource)?;
+            let document = yaml::load_str(std::str::from_utf8(&bytes)?)?;
+            let expanded = crate::normalization::native_snapshot(&document, &raw_authored, path)?;
+            let records =
+                source::native_latest_records(&expanded, &authored, path, &catalog["metadata"])?;
+            let fragment = sha256(&json_bytes(&json!([key, implementation, version]))?);
+            crate::conversion_cache::write(directory, &fragment, &records.typed())?;
+            let mut summary = crate::catalog::record_summary(records)?;
+            summary["family"] = json!(name);
+            summary["implementation"] = json!(implementation);
+            summary["version"] = json!(version);
+            summary["historical_evidence"] = json!(0);
+            snapshots.push(json!({"implementation":implementation, "version":version, "fragment":fragment,
+                "summary":summary, "capture":{"runtime_version":version, "document":expanded.field("document")?.typed()}}));
+        } else if let Some(implementation) = resource["implementation"].as_str() {
             implementations
                 .entry(implementation.into())
                 .or_default()
@@ -638,7 +687,8 @@ pub fn snapshots_cached(
                             directory,
                             &cache_key,
                             name,
-                            &catalog["metadata"]["unified_aliases"],
+                            &catalog["metadata"],
+                            resources,
                         )
                     })
                     .filter(|payload| {
@@ -745,24 +795,32 @@ pub fn snapshots_cached(
                 }
                 // Select the owning dataset only after each sparse timeline has
                 // resolved independently. Interleaving their checkpoints changes inheritance.
-                let route = resources
-                    .iter()
-                    .filter(|row| row["implementation"] == selection.implementation)
-                    .map(|row| {
-                        Ok((
-                            Release::parse(
-                                row["version"].as_str().context("missing route version")?,
-                            )?,
-                            row,
-                        ))
-                    })
-                    .collect::<Result<Vec<_>>>()?
-                    .into_iter()
-                    .filter(|(release, _)| *release <= selection.release)
-                    .max_by(|a, b| a.0.cmp(&b.0));
-                let Some((_, route)) = route else {
-                    continue;
+                let route = if let Some(release) = &selection.release {
+                    resources
+                        .iter()
+                        .filter(|row| {
+                            row["implementation"] == selection.implementation
+                                && row["kind"] == "history"
+                        })
+                        .map(|row| {
+                            Ok((
+                                Release::parse(
+                                    row["version"].as_str().context("missing route version")?,
+                                )?,
+                                row,
+                            ))
+                        })
+                        .collect::<Result<Vec<_>>>()?
+                        .into_iter()
+                        .filter(|(checkpoint, _)| checkpoint <= release)
+                        .max_by(|a, b| a.0.cmp(&b.0))
+                        .map(|(_, row)| row)
+                } else {
+                    resources
+                        .iter()
+                        .find(|row| source::native_latest_path(row).is_some())
                 };
+                let Some(route) = route else { continue };
                 let dataset = route["dataset"].as_str().unwrap_or("");
                 let checkpoint = snapshots
                     .iter()
@@ -778,11 +836,15 @@ pub fn snapshots_cached(
                 let records = crate::conversion_cache::read(&fragment_directory, fragment)
                     .context("conversion fragment changed during assembly")?;
                 let records = Node::from_typed(&records)?;
-                let mut projected = crate::history::selected_snapshot(
-                    &records,
-                    checkpoint["version"].as_str().unwrap(),
-                    &selection.version,
-                )?;
+                let mut projected = if selection.release.is_some() {
+                    crate::history::selected_snapshot(
+                        &records,
+                        checkpoint["version"].as_str().unwrap(),
+                        &selection.version,
+                    )?
+                } else {
+                    std::borrow::Cow::Borrowed(&records)
+                };
                 if !dataset.is_empty()
                     && let Node::Map(records) = projected.to_mut()
                 {
@@ -962,6 +1024,9 @@ pub fn projection(catalog: &Value) -> Result<Value> {
         let version = candidate["version"]
             .as_str()
             .context("missing candidate version")?;
+        if version == crate::normalization::NATIVE_LATEST {
+            continue;
+        }
         let mode_key = if mode == "batch" {
             "b-"
         } else if mode == "batch-on-stream" {
@@ -1025,11 +1090,13 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let key = "a".repeat(64);
         let raw = "input_document: {family: sample}\ngolden_document: {family: sample}\ncases:\n  one:\n    lifecycle: active\n    scenario: tool_only\n    description: one\n    policy: []\n    display_id: UNIFIED.1-tool_only\n    historical_ids: []\n    request: {input: one, init: {}, finish_reason: stop, tools: [], chunks: []}\n    golden: {assembled: []}\n";
-        let aliases = serde_json::json!({"canonical":{"tool_only":"1-tool_only","reason_only":"10-reason_only"},"families":{},"owners":{"1-tool_only":["tool_only"],"10-reason_only":["reason_only"]}});
+        let metadata = serde_json::json!({"unified_aliases":{"canonical":{"tool_only":"1-tool_only","reason_only":"10-reason_only"},"families":{},"owners":{"1-tool_only":["tool_only"],"10-reason_only":["reason_only"]}}});
         let authored = crate::yaml::load_str(raw)?;
         let valid = serde_json::json!({"authored":authored.typed(),"snapshots":[]});
         crate::conversion_cache::write(directory.path(), &key, &valid)?;
-        assert!(super::read_family_cache(directory.path(), &key, "sample", &aliases).is_some());
+        assert!(
+            super::read_family_cache(directory.path(), &key, "sample", &metadata, &[]).is_some()
+        );
         for (from, to) in [
             (
                 "golden: {assembled: []}",
@@ -1047,7 +1114,10 @@ mod tests {
                 crate::conversion_cache::read(directory.path(), &key).is_some(),
                 "checksum admission alone must succeed"
             );
-            assert!(super::read_family_cache(directory.path(), &key, "sample", &aliases).is_none());
+            assert!(
+                super::read_family_cache(directory.path(), &key, "sample", &metadata, &[])
+                    .is_none()
+            );
         }
         Ok(())
     }

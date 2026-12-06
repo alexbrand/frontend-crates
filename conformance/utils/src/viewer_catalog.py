@@ -770,7 +770,8 @@ def build_catalog(
 ) -> dict[str, Any]:
     root = Path(root).resolve()
     if (
-        capture_sources.is_current(root)
+        not (root / "conformance/capture-generation.json").is_file()
+        and capture_sources.is_current(root)
         and unified is None
         and manifest is None
     ):
