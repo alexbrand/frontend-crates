@@ -202,7 +202,6 @@ def replace_native_latest(root: Path, observations: dict) -> list[dict]:
             for family in sorted(observations):
                 locks.enter_context(capture_lock(root, family, "dynamo_v2", "unified"))
             locks.enter_context(unified_history._store_mutation_lock(store_root))
-            locks.enter_context(sources.current_capture_lock(root, exclusive=True))
             if sources.pending_updates(root):
                 raise ValueError("capture publication is pending; recover before replacing native Latest")
             current_targets = {path for path in sources.latest_unified_paths(root) if normalized_yaml.is_native_latest(path)}

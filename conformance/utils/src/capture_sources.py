@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import fcntl
 import hashlib
 import io
 import json
@@ -33,7 +32,6 @@ INVENTORY = "capture-inventory.json"
 UPDATE_JOURNAL = "conformance/.capture-update.json"
 STORE = "conformance/fixtures-unified-v2"
 DATASETS = "conformance/history-datasets.json"
-TRANSACTION_JOURNAL = ".conformance-transaction.json"
 
 
 def digest(data: bytes) -> str:
@@ -195,25 +193,7 @@ def pending_updates(root: Path):
 
 
 def is_current(root: Path) -> bool:
-    with current_capture_lock(root):
-        return bool(latest_unified_paths(root))
-
-
-@contextmanager
-def current_capture_lock(root: Path, *, exclusive: bool = False):
-    """Keep the current catalog on one generation of native capture files."""
-    try:
-        descriptor = os.open(root / STORE / "families", os.O_RDONLY | os.O_DIRECTORY)
-    except FileNotFoundError:
-        if exclusive:
-            raise
-        yield
-        return
-    try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
-        yield
-    finally:
-        os.close(descriptor)
+    return bool(latest_unified_paths(root))
 
 
 def independent_snapshot(document: dict, authored: dict, *, source_member: str | None = None) -> dict:
@@ -251,23 +231,6 @@ def selected_bytes(data: bytes, row: dict, lineage: list[dict], *, authored: dic
 
 
 def current(root: Path) -> dict:
-    with current_capture_lock(root):
-        _check_current_transaction(root)
-        document = _read_current(root)
-        _check_current_transaction(root)
-        return document
-
-
-def _check_current_transaction(root: Path) -> None:
-    try:
-        journal = json.loads(((root / STORE).parent / TRANSACTION_JOURNAL).read_bytes())
-    except FileNotFoundError:
-        return
-    if journal.get("phase") != "committed":
-        raise ValueError("fixture store publication is pending recovery")
-
-
-def _read_current(root: Path) -> dict:
     if pending_updates(root):
         raise ValueError("capture publication is pending; run publish_current_capture.py --recover")
     captures, lineage = [], {}

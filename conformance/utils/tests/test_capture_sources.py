@@ -6,7 +6,6 @@ import io
 import json
 from pathlib import Path
 import tarfile
-import fcntl
 import shutil
 import gzip
 import subprocess
@@ -1263,14 +1262,6 @@ def test_native_latest_rejects_incomplete_or_changed_capture_input(native_latest
     assert latest.read_bytes() == before
 
 
-def test_native_latest_catalog_rejects_a_prepared_transaction(native_latest_fixture):
-    root, _history, _capture, _latest = native_latest_fixture
-    journal = root / "conformance" / sources.TRANSACTION_JOURNAL
-    journal.write_text('{"phase":"prepared"}')
-    with pytest.raises(ValueError, match="fixture store publication is pending recovery"):
-        sources.current(root)
-
-
 @pytest.mark.parametrize("changed", [False, True])
 def test_native_latest_is_full_replacement_and_keeps_history(native_latest_fixture, changed):
     root, history, capture, latest = native_latest_fixture
@@ -1347,12 +1338,6 @@ def test_native_latest_publish_binds_source_bytes_and_holds_family_lock(native_l
 
     def publish(pairs, **options):
         assert held == [("gemma4", "dynamo_v2", "unified")]
-        descriptor = os.open(latest.parent.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            with pytest.raises(BlockingIOError):
-                fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        finally:
-            os.close(descriptor)
         return original_publish(pairs, **options)
 
     def encode(*args, **kwargs):

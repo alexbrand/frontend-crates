@@ -86,7 +86,7 @@ DOCUMENT_DERIVED_KEYS = (
     "capture_origin",
     "captured_with",
 )
-TRANSACTION_JOURNAL = capture_sources.TRANSACTION_JOURNAL
+TRANSACTION_JOURNAL = ".conformance-transaction.json"
 TRANSACTION_SCHEMA_VERSION = 1
 
 
