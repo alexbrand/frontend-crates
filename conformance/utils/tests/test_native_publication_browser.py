@@ -39,7 +39,7 @@ import capture_sources
 import unified_history
 import verify_publication_transport as transport
 from capture_versions import capture_release_sort_key
-from v1_capture_retention import selected_targets
+from replay_latest import PINNED_LATEST_V1
 
 # How long the delivery check may wait for a freshly deployed GitHub Pages site to
 # serve the new revision (main runs f9ea1b2e, 6252b6f4 and 7a2e8f96 saw HTTP 503
@@ -53,9 +53,7 @@ PAGES_PROPAGATION_SECONDS = 300.0
 @pytest.mark.parametrize("implementation", ["dynamo_v1", "dynamo_v1_jail"])
 def test_legacy_family_history_retains_pre_11_releases_and_current_11_snapshot(historical_published_viewer, family, implementation):
     catalog = _published_catalog(historical_published_viewer)
-    expected = next(target["version"] for target in selected_targets(
-        unified_history.load_yaml(ROOT / "conformance/dynamo-capture-inventory.yaml")["targets"])
-        if target["implementation"] == "dynamo_v1")
+    expected = PINNED_LATEST_V1
     current = {row["version"] for row in catalog["capture_generation"]["current"]
                if row["family"] == family and row["implementation"] == implementation}
     assert current == {expected}

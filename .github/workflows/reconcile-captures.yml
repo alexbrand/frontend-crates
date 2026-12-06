@@ -117,7 +117,7 @@ jobs:
           commit-message: 'chore(conformance): reconcile published Dynamo captures'
           title: 'chore(conformance): capture published Dynamo releases'
           body: |
-            Retain all captured releases, add qualified measurements for missing published Dynamo versions, and refresh current v1 snapshots. Unchanged observations reuse the existing history storage while each executed release retains its receipt.
+            Retain captured releases and add qualified measurements for the newest stable Dynamo v2 release. Unchanged observations reuse the existing history storage while each executed release retains its receipt.
 
             This update requires normal review and current-head CI before merge. Use the normal `/ok to test` approval flow; this workflow does not merge the PR.
 
