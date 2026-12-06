@@ -771,6 +771,7 @@ def build_catalog(
     history_source: Path | None = None,
 ) -> dict[str, Any]:
     root = Path(root).resolve()
+    # prepare() calls back here with a staged view that also contains native Latest files.
     if (
         not (root / "conformance/capture-generation.json").is_file()
         and capture_sources.is_current(root)

@@ -297,37 +297,20 @@ fn source_fingerprint(resources: &[Value]) -> Result<String> {
 fn append_history_snapshots(
     snapshots: &mut Vec<Value>,
     history: &crate::history::History,
-    directory: &Path,
-    family_key: &str,
-    family: &str,
     authored: &Node,
+    write_snapshot: &impl Fn(&str, &str, &Node, &Node) -> Result<Value>,
 ) -> Result<()> {
     let mut cursor = crate::history::Cursor::default();
     for (position, capture) in history.captures.iter().enumerate() {
         cursor.apply(history, position)?;
-        let key = sha256(&json_bytes(&json!([
-            family_key,
-            history.implementation,
-            capture.version
-        ]))?);
         let mut records = cursor.records(history, &capture.version)?;
         source::bind_record_requests(&mut records, authored)?;
-        let mut summary = crate::catalog::record_summary(&records)?;
-        summary["family"] = json!(family);
-        summary["implementation"] = json!(history.implementation);
-        summary["version"] = json!(capture.version);
-        crate::conversion_cache::write(directory, &key, &records.typed())?;
-        let mut metadata = json!({"runtime_version":capture.version,
-            "provenance":capture.document.field("provenance")?.typed(),
-            "document":capture.document.field("document")?.typed()});
-        for field in ["execution_proof", "historical_evidence"] {
-            if let Some(value) = capture.document.get(field) {
-                metadata[field] = value.typed();
-            }
-        }
-        snapshots.push(json!({"implementation":history.implementation,
-            "version":capture.version, "fragment":key, "summary":summary,
-            "capture":metadata}));
+        snapshots.push(write_snapshot(
+            &history.implementation,
+            &capture.version,
+            &records,
+            &capture.document,
+        )?);
     }
     Ok(())
 }
@@ -398,7 +381,7 @@ fn read_family_cache(
         snapshot
             .set("records", Node::from_typed(&records).ok()?)
             .ok()?;
-        if version == crate::normalization::NATIVE_LATEST {
+        let source = if version == crate::normalization::NATIVE_LATEST {
             let path = resources
                 .iter()
                 .find_map(|resource| source::native_latest_path(resource))?;
@@ -409,11 +392,11 @@ fn read_family_cache(
             {
                 return None;
             }
-            source::native_latest_records(&snapshot, &authored, path, metadata).ok()?;
+            source::SnapshotSource::NativeLatest(path, metadata)
         } else {
-            source::resolved_snapshot(&snapshot, &authored, family, implementation, version)
-                .ok()?;
-        }
+            source::SnapshotSource::Release(family, implementation, version)
+        };
+        source::resolved_snapshot(&snapshot, &authored, source).ok()?;
     }
     Some(payload)
 }
@@ -448,6 +431,27 @@ pub(crate) fn converted_family(
         return Ok(payload);
     }
     eprintln!("source conversion: {name} miss");
+    let write_snapshot =
+        |implementation: &str, version: &str, records: &Node, snapshot: &Node| -> Result<Value> {
+            let fragment = sha256(&json_bytes(&json!([key, implementation, version]))?);
+            crate::conversion_cache::write(directory, &fragment, &records.typed())?;
+            let mut summary = crate::catalog::record_summary(records)?;
+            summary["family"] = json!(name);
+            summary["implementation"] = json!(implementation);
+            summary["version"] = json!(version);
+            let mut capture = json!({"runtime_version":version});
+            if version != crate::normalization::NATIVE_LATEST {
+                capture["provenance"] = snapshot.field("provenance")?.typed();
+            }
+            capture["document"] = snapshot.field("document")?.typed();
+            for field in ["execution_proof", "historical_evidence"] {
+                if let Some(value) = snapshot.get(field) {
+                    capture[field] = value.typed();
+                }
+            }
+            Ok(json!({"implementation":implementation, "version":version,
+            "fragment":fragment, "summary":summary, "capture":capture}))
+        };
     let mut snapshots = Vec::new();
     let input = resources
         .iter()
@@ -463,21 +467,18 @@ pub(crate) fn converted_family(
             let path =
                 source::native_latest_path(resource).context("invalid native Latest descriptor")?;
             let version = crate::normalization::NATIVE_LATEST;
-            let implementation = resource["implementation"].as_str().unwrap();
+            let implementation = resource["implementation"]
+                .as_str()
+                .context("missing native Latest implementation")?;
             let bytes = source::verified(root, resource)?;
             let document = yaml::load_str(std::str::from_utf8(&bytes)?)?;
             let expanded = crate::normalization::native_snapshot(&document, &raw_authored, path)?;
-            let records =
-                source::native_latest_records(&expanded, &authored, path, &catalog["metadata"])?;
-            let fragment = sha256(&json_bytes(&json!([key, implementation, version]))?);
-            crate::conversion_cache::write(directory, &fragment, &records.typed())?;
-            let mut summary = crate::catalog::record_summary(records)?;
-            summary["family"] = json!(name);
-            summary["implementation"] = json!(implementation);
-            summary["version"] = json!(version);
-            summary["historical_evidence"] = json!(0);
-            snapshots.push(json!({"implementation":implementation, "version":version, "fragment":fragment,
-                "summary":summary, "capture":{"runtime_version":version, "document":expanded.field("document")?.typed()}}));
+            let records = source::resolved_snapshot(
+                &expanded,
+                &authored,
+                source::SnapshotSource::NativeLatest(path, &catalog["metadata"]),
+            )?;
+            snapshots.push(write_snapshot(implementation, version, records, &expanded)?);
         } else if let Some(implementation) = resource["implementation"].as_str() {
             implementations
                 .entry(implementation.into())
@@ -493,43 +494,21 @@ pub(crate) fn converted_family(
         let complete = first_document.get("schema_version") == Some(&Node::Int(2.into()))
             || crate::normalization::is_normalized(&first_document);
         drop(first);
-        if complete {
-            for resource in resources {
-                let history = source::load_history(
-                    root,
-                    &authored,
-                    name,
-                    &implementation,
-                    &[resource],
-                    batch,
-                    source::HistoryAdmission {
-                        limit: reserved,
-                        index,
-                    },
-                )?;
-                append_history_snapshots(
-                    &mut snapshots,
-                    &history,
-                    directory,
-                    key,
-                    name,
-                    &authored,
-                )?;
-            }
-        } else {
+        let group_size = if complete { 1 } else { resources.len() };
+        for group in resources.chunks(group_size) {
             let history = source::load_history(
                 root,
                 &authored,
                 name,
                 &implementation,
-                &resources,
+                group,
                 batch,
                 source::HistoryAdmission {
                     limit: reserved,
                     index,
                 },
             )?;
-            append_history_snapshots(&mut snapshots, &history, directory, key, name, &authored)?;
+            append_history_snapshots(&mut snapshots, &history, &authored, &write_snapshot)?;
         }
     }
 

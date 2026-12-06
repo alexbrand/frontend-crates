@@ -8,6 +8,25 @@ import { sameValue, getField } from './values.js';
 import { validateUnifiedInputs, validateUnifiedSnapshot, validateResolvedUnified } from './resources.js';
 import { expandFamily, expandSnapshot } from './normalization.js';
 
+await test('both native Latest readers require the authored request digest', async () => {
+  const fixture = parseYaml(await readFile(new URL('../utils/tests/fixtures/normalized.yaml', import.meta.url), 'utf8'), { unified: true });
+  const authored = await expandFamily(fixture.authored);
+  const snapshot = await expandSnapshot(fixture.snapshot, fixture.authored);
+  const resource = { path: 'conformance/fixtures-unified-v2/families/sample/dynamo_v2.yaml',
+    family: 'sample', implementation: 'dynamo_v2', version: 'main', kind: 'native-latest', record_contract: 'stream' };
+  const record = snapshot.records.one;
+  record.member = resource.path;
+  record.value.case_key = authored.cases.one.display_id;
+  record.value.document = { mode: 'unified', record_metadata: { parser_path: 'unified' } };
+  record.value.observation = { unavailable: { code: 'test_unavailable' } };
+  const native = { schema_version: 2, document: { mode: 'unified' }, records: snapshot.records };
+  await validateUnifiedSnapshot(native, authored, resource);
+  await validateResolvedUnified(native.records, authored, resource, [resource]);
+  record.value.stimulus.semantic_sha256 = '0'.repeat(64);
+  await assert.rejects(validateUnifiedSnapshot(native, authored, resource), /digest differs/);
+  await assert.rejects(validateResolvedUnified(native.records, authored, resource, [resource]), /digest differs/);
+});
+
 await test('normalized sources preserve typed metadata and frozen request identity', async () => {
   const fixture = parseYaml(await readFile(new URL('../utils/tests/fixtures/normalized.yaml', import.meta.url), 'utf8'), { unified: true });
   for (const variant of fixture.variants) assert(sameValue(await expandFamily(variant.authored), variant.expected));

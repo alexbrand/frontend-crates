@@ -30,6 +30,22 @@ fn index(stage: &Path, path: &str, value: &Value) -> Result<Value> {
     )
 }
 
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+enum CaptureOrder {
+    Release(Release),
+    Main,
+}
+
+fn capture_order(candidate: &Value, implementation: &str) -> Result<CaptureOrder> {
+    let version = candidate["version"].as_str().context("missing version")?;
+    if is_native_latest(candidate["source"].as_str().unwrap_or(""), implementation) {
+        ensure!(version == NATIVE_LATEST, "invalid native Latest identity");
+        Ok(CaptureOrder::Main)
+    } else {
+        Ok(CaptureOrder::Release(Release::parse(version)?))
+    }
+}
+
 fn recent_captures(catalog: &Value) -> Result<BTreeSet<(String, String)>> {
     if catalog["capture_generation"]["mode"] == "latest" {
         return catalog["sources"]["candidates"]
@@ -51,8 +67,7 @@ fn recent_captures(catalog: &Value) -> Result<BTreeSet<(String, String)>> {
             })
             .collect();
     }
-    let mut implementations = BTreeMap::<String, Vec<(Release, String)>>::new();
-    let mut native = BTreeSet::new();
+    let mut newest = BTreeMap::<String, (CaptureOrder, String)>::new();
     for candidate in catalog["sources"]["candidates"]
         .as_array()
         .context("missing candidates")?
@@ -62,35 +77,19 @@ fn recent_captures(catalog: &Value) -> Result<BTreeSet<(String, String)>> {
         let implementation = candidate["implementation"]
             .as_str()
             .context("missing implementation")?;
-        let version = candidate["version"].as_str().context("missing version")?;
-        if is_native_latest(candidate["source"].as_str().unwrap_or(""), implementation) {
-            ensure!(version == NATIVE_LATEST, "invalid native Latest identity");
-            native.insert(implementation.to_string());
-            continue;
+        let order = capture_order(candidate, implementation)?;
+        if newest
+            .get(implementation)
+            .is_none_or(|(current, _)| order > *current)
+        {
+            let version = candidate["version"].as_str().context("missing version")?;
+            newest.insert(implementation.into(), (order, version.into()));
         }
-        implementations
-            .entry(implementation.into())
-            .or_default()
-            .push((Release::parse(version)?, version.into()));
     }
-    let mut selected = BTreeSet::new();
-    for implementation in &native {
-        selected.insert((implementation.clone(), NATIVE_LATEST.into()));
-    }
-    for (implementation, mut versions) in implementations {
-        if native.contains(&implementation) {
-            continue;
-        }
-        versions.sort_by(|a, b| b.0.cmp(&a.0));
-        versions.dedup_by(|a, b| a.1 == b.1);
-        selected.extend(
-            versions
-                .into_iter()
-                .take(1)
-                .map(|(_, version)| (implementation.clone(), version)),
-        );
-    }
-    Ok(selected)
+    Ok(newest
+        .into_iter()
+        .map(|(implementation, (_, version))| (implementation, version))
+        .collect())
 }
 
 fn is_recent(resource: &Value, recent: &BTreeSet<(String, String)>) -> bool {
@@ -238,27 +237,14 @@ pub fn assemble(
     let candidates = catalog["sources"]["candidates"]
         .as_array()
         .context("missing candidates")?;
-    let candidates = candidates
+    let selected = candidates
         .iter()
-        .filter(|candidate| candidate["implementation"] == reference);
-    let selected = if let Some(native) = candidates
-        .clone()
-        .find(|candidate| is_native_latest(candidate["source"].as_str().unwrap_or(""), reference))
-    {
-        Some(native)
-    } else {
-        candidates
-            .map(|candidate| {
-                Ok((
-                    Release::parse(candidate["version"].as_str().context("missing version")?)?,
-                    candidate,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .max_by(|a, b| a.0.cmp(&b.0))
-            .map(|(_, candidate)| candidate)
-    };
+        .filter(|candidate| candidate["implementation"] == reference)
+        .map(|candidate| Ok((capture_order(candidate, reference)?, candidate)))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, candidate)| candidate);
     let default_version = selected
         .and_then(|candidate| candidate["version"].as_str())
         .unwrap_or("");

@@ -1447,7 +1447,11 @@ fn historical_current_snapshot(
     if let Some(proof) = evidence.get("execution_proof") {
         snapshot.set("execution_proof", proof.clone())?;
     }
-    resolved_snapshot(&snapshot, authored, family, implementation, version)?;
+    resolved_snapshot(
+        &snapshot,
+        authored,
+        SnapshotSource::Release(family, implementation, version),
+    )?;
     ensure!(
         sha256(&serde_json::to_vec(&snapshot.canonical_typed()?)?)
             == source.field("semantic_sha256")?.string()?,
@@ -1680,28 +1684,34 @@ fn admitted_member(
     Ok(())
 }
 
-pub fn resolved_snapshot<'a>(
+pub(crate) enum SnapshotSource<'a> {
+    Release(&'a str, &'a str, &'a str),
+    NativeLatest(&'a str, &'a Value),
+}
+
+pub(crate) fn resolved_snapshot<'a>(
     node: &'a Node,
     authored: &Node,
-    family: &str,
-    implementation: &str,
-    version: &str,
+    source: SnapshotSource<'_>,
 ) -> Result<&'a Node> {
-    fields(
-        node,
-        &["schema_version", "provenance", "document", "records"],
-        &[
-            "execution_proof",
-            "historical_evidence",
-            "capture_selection",
-        ],
-    )?;
+    let native = matches!(source, SnapshotSource::NativeLatest(..));
+    let (required, optional): (&[&str], &[&str]) = if native {
+        (&["schema_version", "document", "records"], &[])
+    } else {
+        (
+            &["schema_version", "provenance", "document", "records"],
+            &[
+                "execution_proof",
+                "historical_evidence",
+                "capture_selection",
+            ],
+        )
+    };
+    fields(node, required, optional)?;
     ensure!(
         node.field("schema_version")? == &Node::Int(2.into()),
         "invalid Unified snapshot schema"
     );
-    let provenance = node.field("provenance")?;
-    capture_provenance(provenance, implementation, version)?;
     let document = node.field("document")?;
     document.mapping()?;
     ensure!(
@@ -1710,18 +1720,38 @@ pub fn resolved_snapshot<'a>(
     );
     let cases = authored.field("cases")?;
     let records = node.field("records")?;
-    for (case_id, wrapped) in records.mapping()? {
+    let entries = records.mapping()?;
+    let mut native_cases = if let SnapshotSource::NativeLatest(path, metadata) = source {
+        fields(document, &["mode"], &[])?;
+        ensure!(
+            document.field("mode")?.string()? == "unified",
+            "invalid native Latest mode"
+        );
+        let expected = native_cases(cases, metadata)?;
+        ensure!(
+            entries.len() == expected.len(),
+            "{path} incomplete native Latest case coverage"
+        );
+        Some(expected)
+    } else {
+        None
+    };
+    let wrappers: &[&str] = if native {
+        &[]
+    } else {
+        &["suppress_inherited_from"]
+    };
+    for (case_id, wrapped) in entries {
         let case_id = case_id.string()?;
-        cases.field(case_id)?;
-        fields(wrapped, &["value", "member"], &["suppress_inherited_from"])?;
-        if let Some(flag) = wrapped.get("suppress_inherited_from") {
-            ensure!(
-                flag == &Node::Bool(true),
-                "invalid snapshot inheritance projection"
-            );
-        }
+        let case = if let Some(expected) = &mut native_cases {
+            expected
+                .remove(case_id)
+                .with_context(|| format!("unexpected or repeated native case {case_id}"))?
+        } else {
+            cases.field(case_id)?
+        };
+        fields(wrapped, &["value", "member"], wrappers)?;
         let member = wrapped.field("member")?.string()?;
-        member_identity(member, Some(family), implementation, version)?;
         let value = wrapped.field("value")?;
         fields(
             value,
@@ -1729,8 +1759,25 @@ pub fn resolved_snapshot<'a>(
             &[],
         )?;
         component(value.field("case_key")?.string()?)?;
-        stimulus(value.field("stimulus")?, cases.field(case_id)?)?;
+        stimulus(value.field("stimulus")?, case)?;
         observation(value.field("observation")?)?;
+        let (family, implementation, version) = match source {
+            SnapshotSource::Release(family, implementation, version) => {
+                (family, implementation, version)
+            }
+            SnapshotSource::NativeLatest(path, _) => {
+                ensure!(member == path, "invalid native Latest member");
+                validate_native_record(value, case).with_context(|| format!("{path}:{case_id}"))?;
+                continue;
+            }
+        };
+        if let Some(flag) = wrapped.get("suppress_inherited_from") {
+            ensure!(
+                flag == &Node::Bool(true),
+                "invalid snapshot inheritance projection"
+            );
+        }
+        member_identity(member, Some(family), implementation, version)?;
         let record_document = value.field("document")?;
         record_document.mapping()?;
         let producer_name = record_document
@@ -1746,6 +1793,14 @@ pub fn resolved_snapshot<'a>(
             origin(record_origin, Some(producer_name))?;
         }
     }
+    let (family, implementation, version) = match source {
+        SnapshotSource::Release(family, implementation, version) => {
+            (family, implementation, version)
+        }
+        SnapshotSource::NativeLatest(..) => return Ok(records),
+    };
+    let provenance = node.field("provenance")?;
+    capture_provenance(provenance, implementation, version)?;
     if let Some(proof) = node.get("execution_proof") {
         let mut checkpoint = Node::map();
         checkpoint.set("provenance", provenance.clone())?;
@@ -1807,100 +1862,69 @@ pub(crate) fn native_latest_path(resource: &Value) -> Option<&str> {
     .then_some(path)
 }
 
-pub(crate) fn native_latest_records<'a>(
-    snapshot: &'a Node,
-    authored: &Node,
-    path: &str,
-    metadata: &Value,
-) -> Result<&'a Node> {
-    fields(snapshot, &["schema_version", "document", "records"], &[])?;
-    ensure!(
-        snapshot.field("schema_version")? == &Node::Int(2.into()),
-        "invalid native Latest schema"
-    );
-    let document = snapshot.field("document")?;
-    fields(document, &["mode"], &[])?;
-    ensure!(
-        document.field("mode")?.string()? == "unified",
-        "invalid native Latest mode"
-    );
+fn native_cases<'a>(cases: &'a Node, metadata: &Value) -> Result<BTreeMap<&'a str, &'a Node>> {
     let split = metadata["unified_presentation"]["v1_split_scenarios"]
         .as_array()
         .context("missing split scenario policy")?;
-    let records = snapshot.field("records")?;
-    let mut expected = 0;
-    for (case_id, case) in authored.field("cases")?.mapping()? {
-        if case.field("lifecycle")?.string()? != "active"
-            || split.iter().any(|scenario| {
+    let mut expected = BTreeMap::new();
+    for (case_id, case) in cases.mapping()? {
+        if case.field("lifecycle")?.string()? == "active"
+            && !split.iter().any(|scenario| {
                 scenario.as_str() == case.get("scenario").and_then(|v| v.string().ok())
             })
         {
-            continue;
-        }
-        expected += 1;
-        let case_id = case_id.string()?;
-        let wrapped = records
-            .field(case_id)
-            .with_context(|| format!("{path} missing active native case {case_id}"))?;
-        fields(wrapped, &["member", "value"], &[])?;
-        ensure!(
-            wrapped.field("member")?.string()? == path,
-            "invalid native Latest member"
-        );
-        let value = wrapped.field("value")?;
-        fields(
-            value,
-            &["case_key", "stimulus", "observation", "document"],
-            &[],
-        )?;
-        let bound = value.field("stimulus")?;
-        let request = case.field("request")?;
-        fields(bound, &["inline", "semantic_sha256"], &[])?;
-        ensure!(
-            value
-                .field("case_key")?
-                .equivalent(case.field("display_id")?)
-                && bound.field("inline")?.equivalent(request)
-                && bound.field("semantic_sha256")?.string()? == request_digest(request)?,
-            "{path}:{case_id} native Latest request differs from authored case"
-        );
-        crate::normalization::native_context(value.field("document")?)
-            .with_context(|| format!("{path}:{case_id}"))?;
-        let observed = value.field("observation")?;
-        observation(observed)?;
-        if let Some(output) = observed.get("value") {
-            output.field("assembled")?.array()?;
-            let chunks = output.field("chunks")?.array()?;
-            let schedule = request.field("chunks")?.array()?;
-            let has_finish = if let Some((last, prefix)) = schedule.split_last() {
-                last.mapping()?.len() == 1
-                    && last.get("delta_text").and_then(|v| v.string().ok()) == Some("‹finish›")
-                    && prefix
-                        .iter()
-                        .filter_map(|chunk| chunk.get("delta_text").and_then(|v| v.string().ok()))
-                        .collect::<String>()
-                        == request.field("input")?.string()?
-            } else {
-                false
-            };
+            let case_id = case_id.string()?;
             ensure!(
-                chunks.len() == schedule.len() + usize::from(!has_finish),
-                "{path}:{case_id} incomplete native Latest chunk output"
+                expected.insert(case_id, case).is_none(),
+                "repeated authored native case {case_id}"
             );
-            for chunk in chunks {
-                fields(chunk, &["expected"], &[])?;
-                chunk.field("expected")?.array()?;
-            }
-        } else {
-            let (_, payload) = &observed.mapping()?[0];
-            fields(payload, &["code"], &["detail", "message"])?;
         }
     }
+    Ok(expected)
+}
+
+fn validate_native_record(value: &Node, case: &Node) -> Result<()> {
+    let bound = value.field("stimulus")?;
+    let request = case.field("request")?;
+    fields(bound, &["inline", "semantic_sha256"], &[])?;
     ensure!(
-        records.mapping()?.len() == expected,
-        "{path} contains non-native cases"
+        value
+            .field("case_key")?
+            .equivalent(case.field("display_id")?)
+            && bound.field("inline")?.equivalent(request)
+            && matches!(bound.field("semantic_sha256")?, Node::Str(_)),
+        "native Latest request differs from authored case"
     );
-    Ok(records)
+    crate::normalization::native_context(value.field("document")?)?;
+    let observed = value.field("observation")?;
+    if let Some(output) = observed.get("value") {
+        output.field("assembled")?.array()?;
+        let chunks = output.field("chunks")?.array()?;
+        let schedule = request.field("chunks")?.array()?;
+        let has_finish = if let Some((last, prefix)) = schedule.split_last() {
+            last.mapping()?.len() == 1
+                && last.get("delta_text").and_then(|v| v.string().ok()) == Some("‹finish›")
+                && prefix
+                    .iter()
+                    .filter_map(|chunk| chunk.get("delta_text").and_then(|v| v.string().ok()))
+                    .collect::<String>()
+                    == request.field("input")?.string()?
+        } else {
+            false
+        };
+        ensure!(
+            chunks.len() == schedule.len() + usize::from(!has_finish),
+            "incomplete native Latest chunk output"
+        );
+        for chunk in chunks {
+            fields(chunk, &["expected"], &[])?;
+            chunk.field("expected")?.array()?;
+        }
+    } else {
+        let (_, payload) = &observed.mapping()?[0];
+        fields(payload, &["code"], &["detail", "message"])?;
+    }
+    Ok(())
 }
 
 pub struct HistoryAdmission<'a> {
@@ -1942,8 +1966,12 @@ pub fn load_history(
             raw
         };
         if raw.get("schema_version") == Some(&Node::Int(2.into())) {
-            let records = resolved_snapshot(&raw, authored, family, implementation, version)
-                .with_context(|| member.to_string())?;
+            let records = resolved_snapshot(
+                &raw,
+                authored,
+                SnapshotSource::Release(family, implementation, version),
+            )
+            .with_context(|| member.to_string())?;
             for (_, record) in records.mapping()? {
                 let source_path = record.field("member")?.string()?;
                 admitted_member(
@@ -2763,13 +2791,92 @@ mod tests {
     }
 
     #[test]
+    fn native_snapshot_rejects_duplicate_typed_case_ids() -> Result<()> {
+        let mut authored = yaml::load_str(
+            "cases:\n  one: {lifecycle: active, scenario: sample, display_id: UNIFIED.1, request: {input: sample, init: {}, finish_reason: stop, tools: [], chunks: []}}\n",
+        )?;
+        let mut cases = authored.field("cases")?.clone();
+        let first = cases.field("one")?.clone();
+        cases.set("two", first.clone())?;
+        authored.set("cases", cases)?;
+        let path = "conformance/fixtures-unified-v2/families/sample/dynamo_v2.yaml";
+        let mut record = yaml::load_str(
+            "member: ''\nvalue:\n  case_key: UNIFIED.1\n  stimulus: {}\n  observation: {unavailable: {code: test_unavailable}}\n  document: {mode: unified, record_metadata: {parser_path: unified}}\n",
+        )?;
+        record.set("member", Node::Str(path.into()))?;
+        let request = first.field("request")?;
+        let mut stimulus = Node::map();
+        stimulus.set("inline", request.clone())?;
+        stimulus.set("semantic_sha256", Node::Str(request_digest(request)?))?;
+        let mut value = record.field("value")?.clone();
+        value.set("stimulus", stimulus)?;
+        record.set("value", value)?;
+        let metadata = serde_json::json!({"unified_presentation":{"v1_split_scenarios":[]}});
+        let mut snapshot =
+            yaml::load_str("schema_version: 2\ndocument: {mode: unified}\nrecords: {}\n")?;
+        let mut records = Node::map();
+        records.set("one", record.clone())?;
+        records.set("two", record.clone())?;
+        snapshot.set("records", records)?;
+        resolved_snapshot(
+            &snapshot,
+            &authored,
+            SnapshotSource::NativeLatest(path, &metadata),
+        )?;
+        let repeated = Node::Map(vec![
+            (Node::Str("one".into()), record.clone()),
+            (Node::Str("one".into()), record),
+        ]);
+        snapshot.set("records", Node::from_typed(&repeated.typed())?)?;
+        let error = resolved_snapshot(
+            &snapshot,
+            &authored,
+            SnapshotSource::NativeLatest(path, &metadata),
+        )
+        .expect_err("duplicate typed records must not replace missing cases");
+        assert!(
+            error
+                .to_string()
+                .contains("unexpected or repeated native case one")
+        );
+
+        let mut duplicate_case = first.clone();
+        duplicate_case.set("scenario", Node::Str("other".into()))?;
+        duplicate_case.set("display_id", Node::Str("UNIFIED.2".into()))?;
+        let repeated = Node::Map(vec![
+            (Node::Str("one".into()), duplicate_case),
+            (Node::Str("one".into()), first),
+        ]);
+        authored.set("cases", Node::from_typed(&repeated.typed())?)?;
+        let mut records = Node::map();
+        records.set("one", snapshot.field("records")?.field("one")?.clone())?;
+        snapshot.set("records", records)?;
+        let error = resolved_snapshot(
+            &snapshot,
+            &authored,
+            SnapshotSource::NativeLatest(path, &metadata),
+        )
+        .expect_err("duplicate typed authored cases must not collapse");
+        assert!(
+            error
+                .to_string()
+                .contains("repeated authored native case one")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn complete_snapshot_binds_stimulus_and_record_provenance() -> Result<()> {
         let authored = yaml::load_str(
             "cases:\n  id:\n    request: {input: sample, init: {}, finish_reason: stop, tools: [], chunks: []}\n",
         )?;
         let snapshot = "schema_version: 2\nprovenance: {status: legacy, captured_with: {dynamo_v2: '0.1.0'}}\ndocument: {}\nrecords:\n  id:\n    member: conformance/fixtures-unified-v2/families/sample/dynamo_v2-0.1.0.yaml\n    value:\n      case_key: UNIFIED.1\n      stimulus: {ref: current}\n      observation: {value: {assembled: []}}\n      document: {captured_with: {dynamo_v2: '0.1.0'}}\n";
         let valid = yaml::load_str(snapshot)?;
-        resolved_snapshot(&valid, &authored, "sample", "dynamo_v2", "0.1.0")?;
+        resolved_snapshot(
+            &valid,
+            &authored,
+            SnapshotSource::Release("sample", "dynamo_v2", "0.1.0"),
+        )?;
 
         let overridden_producer = yaml::load_str(
             &snapshot
@@ -2785,9 +2892,7 @@ mod tests {
         resolved_snapshot(
             &overridden_producer,
             &authored,
-            "sample",
-            "dynamo_v2",
-            "0.1.1",
+            SnapshotSource::Release("sample", "dynamo_v2", "0.1.1"),
         )?;
 
         let malformed_stimulus = yaml::load_str(&snapshot.replace("ref: current", "ref: wrong"))?;
@@ -2795,9 +2900,7 @@ mod tests {
             resolved_snapshot(
                 &malformed_stimulus,
                 &authored,
-                "sample",
-                "dynamo_v2",
-                "0.1.0"
+                SnapshotSource::Release("sample", "dynamo_v2", "0.1.0")
             )
             .is_err()
         );
@@ -2810,9 +2913,7 @@ mod tests {
             resolved_snapshot(
                 &mismatched_provenance,
                 &authored,
-                "sample",
-                "dynamo_v2",
-                "0.1.0"
+                SnapshotSource::Release("sample", "dynamo_v2", "0.1.0")
             )
             .is_err()
         );
@@ -2825,9 +2926,7 @@ mod tests {
             resolved_snapshot(
                 &missing_provenance,
                 &authored,
-                "sample",
-                "dynamo_v2",
-                "0.1.0"
+                SnapshotSource::Release("sample", "dynamo_v2", "0.1.0")
             )
             .is_err()
         );
@@ -2837,8 +2936,12 @@ mod tests {
             "document: {captured_with: {dynamo_v2: '0.1.0'}, capture_origin: {crate_version: '0.1.0', source_sha256: bad}}",
         ))?;
         assert!(
-            resolved_snapshot(&malformed_origin, &authored, "sample", "dynamo_v2", "0.1.0")
-                .is_err()
+            resolved_snapshot(
+                &malformed_origin,
+                &authored,
+                SnapshotSource::Release("sample", "dynamo_v2", "0.1.0")
+            )
+            .is_err()
         );
         Ok(())
     }

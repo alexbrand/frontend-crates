@@ -203,33 +203,21 @@ async function validateExecutionProof(proof, inputDocument, provenance, implemen
 
 export async function validateUnifiedSnapshot(snapshot, inputDocument, resource, splitScenarios = []) {
   const { path, implementation, version } = resource;
-  if (isNativeLatest(path, implementation)) {
-    keys(snapshot, ['schema_version', 'document', 'records'], ['schema_version', 'document', 'records'], path);
-    if (snapshot.schema_version !== 2n && snapshot.schema_version !== 2
-        || !sameValue(snapshot.document, { mode: 'unified' })) throw new Error(`${path} invalid native Latest snapshot`);
-    await validateNativeRecords(snapshot.records, inputDocument, resource, splitScenarios);
-    return snapshot;
-  }
-  const fields = ['schema_version', 'provenance', 'document', 'records'];
-  keys(snapshot, fields, [...fields, 'execution_proof', 'historical_evidence', 'capture_selection'], path);
+  const native = isNativeLatest(path, implementation);
+  const fields = ['schema_version', 'document', 'records'];
+  const releaseFields = [...fields, 'provenance'];
+  keys(snapshot, native ? fields : releaseFields,
+    native ? fields : [...releaseFields, 'execution_proof', 'historical_evidence', 'capture_selection'], path);
   if (snapshot.schema_version !== 2n && snapshot.schema_version !== 2) throw new Error(`${path} invalid Unified snapshot schema`);
-  validateCaptureVersion(resource);
-  const provenance = mapping(snapshot.provenance, `${path}.provenance`);
-  validateCaptureProvenance(provenance, implementation, version, path);
-  mapping(snapshot.document, `${path}.document`);
-  if (['capture_origin', 'captured_with'].some(field => hasField(snapshot.document, field))) throw new Error(`${path} repeats derived provenance`);
-  stringMapping(snapshot.records, `${path}.records`);
-  for (const [caseId, record] of Object.entries(snapshot.records)) {
-    if (!Object.hasOwn(inputDocument.cases, caseId)) throw new Error(`${path}:${caseId} is an unknown case`);
-    keys(record, ['value', 'member'], ['value', 'member', 'suppress_inherited_from'], `${path}:${caseId}`);
-    if (typeof record.member !== 'string' || !/^conformance\/fixtures-unified-v2\/families\/[a-z0-9_]+\/[A-Za-z0-9_.+-]+\.yaml$/.test(record.member)) throw new Error(`${path}:${caseId} has an invalid source member`);
-    if (Object.hasOwn(record, 'suppress_inherited_from') && record.suppress_inherited_from !== true) throw new Error('invalid snapshot inheritance projection');
-    const value = record.value;
-    keys(value, ['case_key', 'stimulus', 'observation', 'document'], ['case_key', 'stimulus', 'observation', 'document'], `${path}:${caseId}.value`);
-    component(value.case_key, `${path}:${caseId}.case_key`);
-    await validateStimulus(value.stimulus, inputDocument.cases[caseId], `${path}:${caseId}`);
-    mapping(value.document, `${path}:${caseId}.value.document`);
+  if (native && !sameValue(snapshot.document, { mode: 'unified' })) throw new Error(`${path} invalid native Latest snapshot`);
+  const provenance = snapshot.provenance;
+  if (!native) {
+    validateCaptureVersion(resource);
+    validateCaptureProvenance(mapping(provenance, `${path}.provenance`), implementation, version, path);
+    mapping(snapshot.document, `${path}.document`);
+    if (['capture_origin', 'captured_with'].some(field => hasField(snapshot.document, field))) throw new Error(`${path} repeats derived provenance`);
   }
+  await validateSnapshotRecords(snapshot.records, inputDocument, resource, splitScenarios);
   if (Object.hasOwn(snapshot, 'execution_proof')) {
     const executed = {};
     for (const [caseId, wrapped] of Object.entries(snapshot.records)) {
@@ -407,21 +395,21 @@ async function validateChanges(changes, inputDocument, path) {
     keys(change, [], ['case_key', 'stimulus', 'observation'], where);
     if (!Object.keys(change).length) throw new Error(`${where} has empty change`);
     if (Object.hasOwn(change, 'case_key')) component(change.case_key, `${where}.case_key`);
-    if (Object.hasOwn(change, 'stimulus')) {
-    await validateStimulus(change.stimulus, input, where);
-    }
-    if (Object.hasOwn(change, 'observation')) {
-    const observation = mapping(change.observation, `${where}.observation`);
-    const outcomes = ['value', 'error', 'unavailable'].filter((state) => Object.hasOwn(observation, state));
-    if (outcomes.length !== 1) throw new Error(`${where} must contain exactly one observation state`);
-    keys(observation, outcomes, outcomes, `${where}.observation`);
-    const payload = mapping(observation[outcomes[0]], `${where}.observation.${outcomes[0]}`);
-    if (outcomes[0] === 'value') {
-      keys(payload, [], ['assembled', 'chunks'], `${where}.observation.value`);
-      if (!Object.hasOwn(payload, 'assembled') && !Object.hasOwn(payload, 'chunks')) throw new Error(`${where}.value needs assembled or chunks`);
-    } else string(getField(payload, 'code'), `${where}.observation.${outcomes[0]}.code`);
+    if (Object.hasOwn(change, 'stimulus')) await validateStimulus(change.stimulus, input, where);
+    if (Object.hasOwn(change, 'observation')) validateObservation(change.observation, where);
   }
-    }
+}
+
+function validateObservation(observation, where) {
+  mapping(observation, `${where}.observation`);
+  const outcomes = ['value', 'error', 'unavailable'].filter(state => Object.hasOwn(observation, state));
+  if (outcomes.length !== 1) throw new Error(`${where} must contain exactly one observation state`);
+  keys(observation, outcomes, outcomes, `${where}.observation`);
+  const payload = mapping(observation[outcomes[0]], `${where}.observation.${outcomes[0]}`);
+  if (outcomes[0] === 'value') {
+    keys(payload, [], ['assembled', 'chunks'], `${where}.observation.value`);
+    if (!Object.hasOwn(payload, 'assembled') && !Object.hasOwn(payload, 'chunks')) throw new Error(`${where}.value needs assembled or chunks`);
+  } else string(getField(payload, 'code'), `${where}.observation.${outcomes[0]}.code`);
 }
 
 async function validateCapturePayload(document, inputDocument, resource) {
@@ -475,45 +463,62 @@ function selectUnifiedFile(resources, family, implementation, version) {
     .sort((left, right) => compareVersions(right.version, left.version))[0];
 }
 
-async function validateNativeRecords(records, inputDocument, source, splitScenarios) {
-  const { path, family } = source;
-  if (!nativeResource(source, family)) throw new Error(`${path} invalid native Latest source`);
-  stringMapping(records, path);
-  const expected = Object.entries(inputDocument.cases).filter(([, input]) =>
-    input.lifecycle === 'active' && !splitScenarios.includes(input.scenario));
-  if (expected.length !== Object.keys(records).length) throw new Error(`${path} incomplete native Latest case coverage`);
-  const changes = Object.create(null);
-  for (const [id, input] of expected) {
-    const where = `${path}:${id}`;
-    const record = records[id];
-    keys(record, ['member', 'value'], ['member', 'value'], where);
-    if (record.member !== path) throw new Error(`${where} invalid native Latest member`);
-    const { value } = record;
-    keys(value, ['case_key', 'stimulus', 'observation', 'document'], ['case_key', 'stimulus', 'observation', 'document'], where);
-    keys(value.stimulus, ['inline', 'semantic_sha256'], ['inline', 'semantic_sha256'], where);
-    if (value.case_key !== input.display_id || !sameValue(value.stimulus.inline, input.request)
-        || typeof value.stimulus.semantic_sha256 !== 'string') throw new Error(`${where} native Latest request differs from authored case`);
-    validateNativeContext(value.document);
-    changes[id] = { case_key: value.case_key, stimulus: value.stimulus, observation: value.observation };
-    const output = getField(value.observation, 'value');
-    if (output !== undefined) {
-      const schedule = input.request.chunks;
-      const finish = sameValue(schedule.at(-1), { delta_text: '‹finish›' })
-        && schedule.slice(0, -1).map(chunk => getField(chunk, 'delta_text') || '').join('') === input.request.input;
-      const chunks = getField(output, 'chunks');
-      if (!Array.isArray(getField(output, 'assembled')) || !Array.isArray(chunks)
-          || chunks.length !== schedule.length + Number(!finish)) throw new Error(`${where} incomplete native Latest chunk output`);
-      for (const chunk of chunks) {
-        keys(chunk, ['expected'], ['expected'], where);
-        if (!Array.isArray(chunk.expected)) throw new Error(`${where} invalid native Latest chunk`);
-      }
-    } else {
-      const failure = getField(value.observation, 'error') ?? getField(value.observation, 'unavailable');
-      keys(failure, ['code'], ['code', 'detail', 'message'], where);
+async function validateSnapshotRecords(records, inputDocument, resource, splitScenarios) {
+  const { path, family, implementation } = resource;
+  const native = isNativeLatest(path, implementation);
+  if (native && !nativeResource(resource, family)) throw new Error(`${path} invalid native Latest source`);
+  stringMapping(records, `${path}.records`);
+  const cases = inputDocument.cases;
+  if (native) {
+    const expected = Object.entries(cases).filter(([, input]) =>
+      input.lifecycle === 'active' && !splitScenarios.includes(input.scenario));
+    if (expected.length !== Object.keys(records).length || expected.some(([id]) => !Object.hasOwn(records, id))) {
+      throw new Error(`${path} incomplete native Latest case coverage`);
     }
   }
-  await validateChanges(changes, inputDocument, path);
+  for (const [caseId, record] of Object.entries(records)) {
+    const where = `${path}:${caseId}`;
+    if (!Object.hasOwn(cases, caseId)) throw new Error(`${where} is an unknown case`);
+    const recordFields = ['value', 'member'];
+    keys(record, recordFields, native ? recordFields : [...recordFields, 'suppress_inherited_from'], where);
+    if (native ? record.member !== path
+      : typeof record.member !== 'string' || !/^conformance\/fixtures-unified-v2\/families\/[a-z0-9_]+\/[A-Za-z0-9_.+-]+\.yaml$/.test(record.member)) {
+      throw new Error(`${where} has an invalid source member`);
+    }
+    if (Object.hasOwn(record, 'suppress_inherited_from') && record.suppress_inherited_from !== true) throw new Error('invalid snapshot inheritance projection');
+    const { value } = record;
+    const fields = ['case_key', 'stimulus', 'observation', 'document'];
+    keys(value, fields, fields, `${where}.value`);
+    component(value.case_key, `${where}.case_key`);
+    await validateStimulus(value.stimulus, cases[caseId], where);
+    if (native) validateNativeRecord(value, cases[caseId], where);
+    else mapping(value.document, `${where}.value.document`);
+  }
   return records;
+}
+
+function validateNativeRecord(value, input, where) {
+  keys(value.stimulus, ['inline', 'semantic_sha256'], ['inline', 'semantic_sha256'], `${where}.stimulus`);
+  if (value.case_key !== input.display_id || !sameValue(value.stimulus.inline, input.request)
+      || typeof value.stimulus.semantic_sha256 !== 'string') throw new Error(`${where} native Latest request differs from authored case`);
+  validateNativeContext(value.document);
+  validateObservation(value.observation, where);
+  const output = getField(value.observation, 'value');
+  if (output !== undefined) {
+    const schedule = input.request.chunks;
+    const finish = sameValue(schedule.at(-1), { delta_text: '‹finish›' })
+      && schedule.slice(0, -1).map(chunk => getField(chunk, 'delta_text') || '').join('') === input.request.input;
+    const chunks = getField(output, 'chunks');
+    if (!Array.isArray(getField(output, 'assembled')) || !Array.isArray(chunks)
+        || chunks.length !== schedule.length + Number(!finish)) throw new Error(`${where} incomplete native Latest chunk output`);
+    for (const chunk of chunks) {
+      keys(chunk, ['expected'], ['expected'], where);
+      if (!Array.isArray(chunk.expected)) throw new Error(`${where} invalid native Latest chunk`);
+    }
+  } else {
+    const failure = getField(value.observation, 'error') ?? getField(value.observation, 'unavailable');
+    keys(failure, ['code'], ['code', 'detail', 'message'], where);
+  }
 }
 
 const originalSourcesByPath = new WeakMap();
@@ -522,7 +527,7 @@ export async function validateResolvedUnified(records, inputDocument, resource, 
   if (resource.version === NATIVE_LATEST) {
     const source = selectUnifiedFile(originals, resource.family, resource.implementation, resource.version);
     if (!source || resource.record_contract !== 'stream') throw new Error(`${resource.path} missing native Latest source`);
-    return validateNativeRecords(records, inputDocument, source, splitScenarios);
+    return validateSnapshotRecords(records, inputDocument, source, splitScenarios);
   }
   validateCaptureVersion(resource);
   stringMapping(records, resource.path);

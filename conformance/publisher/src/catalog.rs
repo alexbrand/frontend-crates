@@ -154,13 +154,8 @@ fn document(name: &str, bytes: &[u8]) -> Result<(Value, Option<Value>, Option<Va
     } else if let ["families", family, file] = parts.as_slice() {
         let (implementation, version, kind) = source::capture_identity(file)?;
         let native = kind == "native-latest";
-        ensure!(
-            !native || crate::normalization::is_normalized(&node),
-            "invalid native Latest schema"
-        );
-        if node.get("schema_version") != Some(&Node::Int(2.into()))
-            && !crate::normalization::is_normalized(&node)
-        {
+        let normalized = crate::normalization::is_normalized(&node);
+        if !native && !normalized && node.get("schema_version") != Some(&Node::Int(2.into())) {
             indexed["execution"] = node
                 .get("execution")
                 .map(Node::string)
@@ -169,7 +164,7 @@ fn document(name: &str, bytes: &[u8]) -> Result<(Value, Option<Value>, Option<Va
             return Ok((indexed, None, None));
         }
         let summary_records;
-        let records = if crate::normalization::is_normalized(&node) {
+        let records = if native || normalized {
             summary_records = crate::normalization::summary_records(&node, native)?;
             indexed["schema_version"] = json!(2);
             &summary_records
