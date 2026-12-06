@@ -80,7 +80,7 @@ if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
   printf 'capture_report_directory=%s\n' "$CONFORMANCE_CAPTURE_REPORT_DIR" >> "$GITHUB_OUTPUT"
 fi
 run 'Conformance tests' cargo nextest run --locked "${conformance_tests[@]}" \
-  -E 'not binary(unified_parity) or test(=unified_parser_matches_the_golden_oracle)'
+  -E 'not binary(unified_parity) or test(/^unified_parser_matches_the_golden_oracle::/)'
 # Video tests use libvpx for CPU decoding on runners without an NVIDIA GPU.
 if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
   run 'Refresh package index' sudo apt-get update
