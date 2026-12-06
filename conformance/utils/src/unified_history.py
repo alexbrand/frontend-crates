@@ -86,7 +86,7 @@ DOCUMENT_DERIVED_KEYS = (
     "capture_origin",
     "captured_with",
 )
-TRANSACTION_JOURNAL = ".conformance-transaction.json"
+TRANSACTION_JOURNAL = capture_sources.TRANSACTION_JOURNAL
 TRANSACTION_SCHEMA_VERSION = 1
 
 
@@ -155,7 +155,8 @@ def _parse_yaml(path: Path, text: str | bytes) -> dict:
         return normalized_yaml.expand_family(document)
     authored_path = path.parent / FAMILY_DOCUMENT_NAME
     authored = _parse_yaml_raw(authored_path, authored_path.read_bytes())
-    return normalized_yaml.expand_snapshot(document, authored)
+    native_latest = normalized_yaml.is_native_latest(path) and "capture_selection" not in document
+    return normalized_yaml.expand_snapshot(document, authored, native_latest=native_latest)
 
 
 def dump_yaml(value: dict, *, shared_metadata: bool = False) -> str:
@@ -527,6 +528,7 @@ class Store:
     families: dict[str, Family]
     histories: dict[tuple[str, str], History]
     resources: dict[str, dict] = field(default_factory=dict)
+    native_latest: dict[str, dict] = field(default_factory=dict)
 
     def history_for_capture(self, family_name: str, implementation: str) -> History:
         key = (family_name, implementation)
@@ -971,37 +973,50 @@ def _validate_historical_evidence(snapshot: dict, family: Family, implementation
 
 
 def _validate_complete_snapshot(path: Path, snapshot: dict, family: Family,
-                                implementation: str, version: str) -> None:
+                                implementation: str, version: str | None) -> None:
     where = str(path)
-    _require_keys(snapshot, {"schema_version", "provenance", "document", "records"},
-                  {"schema_version", "provenance", "document", "records", "execution_proof", "historical_evidence", "capture_selection"}, where)
+    native_latest = version is None and normalized_yaml.is_native_latest(path, implementation)
+    fields = {"schema_version", "document", "records"}
+    if native_latest:
+        _require_keys(snapshot, fields, fields, where)
+    else:
+        _require_keys(snapshot, fields | {"provenance"},
+                      fields | {"provenance", "execution_proof", "historical_evidence", "capture_selection"}, where)
     if type(snapshot["schema_version"]) is not int or snapshot["schema_version"] != 2:
         raise ValueError(f"invalid Unified snapshot schema: {where}")
-    provenance = _validate_capture_provenance(snapshot["provenance"], path, implementation, version)
+    provenance = None if native_latest else _validate_capture_provenance(snapshot["provenance"], path, implementation, version)
     document = _mapping(snapshot["document"], f"{where}.document")
     if set(document) & set(DOCUMENT_DERIVED_KEYS):
         raise ValueError(f"snapshot document repeats derived provenance: {where}")
     records = _mapping(snapshot["records"], f"{where}.records")
+    if native_latest:
+        active_native = {key for key, case in family.cases.items() if case["lifecycle"] == "active"
+                         and case["scenario"] not in capture_stimulus.V1_SPLIT_SCENARIOS}
+        if records.keys() != active_native:
+            raise ValueError(f"native latest capture must cover every active native case: {where}")
     for case_id, wrapped in records.items():
         case = family.cases.get(case_id)
         if case is None:
             raise ValueError(f"unknown case in {where}: {case_id}")
         wrapped = _mapping(wrapped, f"{where}:{case_id}")
-        _require_keys(wrapped, {"value", "member"}, {"value", "member", "suppress_inherited_from"}, f"{where}:{case_id}")
-        if "suppress_inherited_from" in wrapped and wrapped["suppress_inherited_from"] is not True:
-            raise ValueError(f"invalid snapshot inheritance projection: {where}:{case_id}")
-        member = wrapped["member"]
-        if not isinstance(member, str):
-            raise ValueError(f"invalid snapshot source member: {where}:{case_id}")
-        match = re.fullmatch(
-            rf"conformance/fixtures-unified-v2/families/{re.escape(family.name)}/"
-            r"(?P<implementation>[A-Za-z0-9_.+-]+)-(?P<version>[0-9][A-Za-z0-9.+-]*)\.yaml",
-            member,
-        )
-        if match is None or match["implementation"] != implementation:
-            raise ValueError(f"invalid snapshot source member: {where}:{case_id}")
-        if _capture_release_sort_key(match["version"]) > _capture_release_sort_key(version):
-            raise ValueError(f"snapshot source member is too new: {where}:{case_id}")
+        if native_latest:
+            _require_keys(wrapped, {"value"}, {"value"}, f"{where}:{case_id}")
+        else:
+            _require_keys(wrapped, {"value", "member"}, {"value", "member", "suppress_inherited_from"}, f"{where}:{case_id}")
+            if "suppress_inherited_from" in wrapped and wrapped["suppress_inherited_from"] is not True:
+                raise ValueError(f"invalid snapshot inheritance projection: {where}:{case_id}")
+            member = wrapped["member"]
+            if not isinstance(member, str):
+                raise ValueError(f"invalid snapshot source member: {where}:{case_id}")
+            match = re.fullmatch(
+                rf"conformance/fixtures-unified-v2/families/{re.escape(family.name)}/"
+                r"(?P<implementation>[A-Za-z0-9_.+-]+)-(?P<version>[0-9][A-Za-z0-9.+-]*)\.yaml",
+                member,
+            )
+            if match is None or match["implementation"] != implementation:
+                raise ValueError(f"invalid snapshot source member: {where}:{case_id}")
+            if _capture_release_sort_key(match["version"]) > _capture_release_sort_key(version):
+                raise ValueError(f"snapshot source member is too new: {where}:{case_id}")
         value = _mapping(wrapped["value"], f"{where}:{case_id}.value")
         _require_keys(value, {"case_key", "stimulus", "observation", "document"},
                       {"case_key", "stimulus", "observation", "document"}, f"{where}:{case_id}.value")
@@ -1009,11 +1024,25 @@ def _validate_complete_snapshot(path: Path, snapshot: dict, family: Family,
         _validate_stimulus(value["stimulus"], case, f"{where}:{case_id}.stimulus")
         _validate_observation(value["observation"], f"{where}:{case_id}.observation")
         record_document = _mapping(value["document"], f"{where}:{case_id}.document")
-        captured_with = _mapping(record_document.get("captured_with"), f"{where}:{case_id}.captured_with")
-        producer_version = captured_with.get(implementation)
-        if (not isinstance(producer_version, str)
-                or _capture_release_sort_key(provenance_release_version(producer_version)) > _capture_release_sort_key(version)):
-            raise ValueError(f"invalid snapshot record producer version: {where}:{case_id}")
+        producer_version = None
+        if native_latest:
+            if value["case_key"] != case["display_id"] or not typed_equal(value["stimulus"].get("inline"), case["request"]):
+                raise ValueError(f"native latest request differs from active authored case: {where}:{case_id}")
+            output = value["observation"].get("value")
+            if output is not None:
+                request = capture_stimulus._without_synthetic_finish_step(case["request"])
+                chunks = output.get("chunks")
+                if (not isinstance(output.get("assembled"), list) or not isinstance(chunks, list)
+                        or len(chunks) != len(request["chunks"]) + 1
+                        or any(not isinstance(chunk, dict) or set(chunk) != {"expected"}
+                               or not isinstance(chunk["expected"], list) for chunk in chunks)):
+                    raise ValueError(f"native latest requires complete assembled and chunk output: {where}:{case_id}")
+        else:
+            captured_with = _mapping(record_document.get("captured_with"), f"{where}:{case_id}.captured_with")
+            producer_version = captured_with.get(implementation)
+            if (not isinstance(producer_version, str)
+                    or _capture_release_sort_key(provenance_release_version(producer_version)) > _capture_release_sort_key(version)):
+                raise ValueError(f"invalid snapshot record producer version: {where}:{case_id}")
         if "record_metadata" in record_document:
             _mapping(record_document["record_metadata"], f"{where}:{case_id}.record_metadata")
         _validate_resolved_record_contract(
@@ -1023,6 +1052,8 @@ def _validate_complete_snapshot(path: Path, snapshot: dict, family: Family,
             f"{where}:{case_id}",
             source_version=producer_version,
         )
+    if native_latest:
+        return
     _validate_historical_evidence(snapshot, family, implementation, version, where,
                                   records={key: wrapped["value"] for key, wrapped in records.items()})
     if "execution_proof" in snapshot:
@@ -1389,7 +1420,7 @@ def _load_expanded_store_unlocked(root: Path, *, allow_empty_history: bool = Fal
     return Store(root, families, dict(sorted(histories.items())), resource_index)
 
 
-def _load_families_unlocked(root: Path) -> dict[str, Family]:
+def _load_families_unlocked(root: Path, *, raw_documents: dict[Path, dict] | None = None) -> dict[str, Family]:
     families_root = root / "families"
     if families_root.is_symlink() or not families_root.is_dir():
         raise ValueError(f"Unified families must be a regular directory: {families_root}")
@@ -1406,7 +1437,8 @@ def _load_families_unlocked(root: Path) -> dict[str, Family]:
     for path in family_paths:
         if path.is_symlink() or not path.is_file():
             raise ValueError(f"Unified family has no {FAMILY_DOCUMENT_NAME}: {path.parent}")
-        family = _validate_family(path, load_yaml(path))
+        document = load_yaml(path) if raw_documents is None else normalized_yaml.expand_family(raw_documents[path])
+        family = _validate_family(path, document)
         if family.name in families:
             raise ValueError(f"duplicate family: {family.name}")
         families[family.name] = family
@@ -1640,6 +1672,8 @@ def preserve_current_snapshots(checkout: Path, store: Store, *,
             data = path.read_bytes()
             snapshot = _parse_yaml(path, data)
             selection = snapshot.get("capture_selection")
+            if normalized_yaml.is_native_latest(path, implementation) and selection is None:
+                continue
             if (not data.startswith(b"capture_selection: ") or not isinstance(selection, dict)
                     or hashlib.sha256(data.split(b"\n", 1)[1]).hexdigest() != selection.get("payload_sha256")):
                 raise ValueError(f"invalid current snapshot identity: {path}")
@@ -1765,6 +1799,8 @@ def refresh_current_snapshots(checkout: Path, store: Store, *,
             previous = path.read_bytes() if path.exists() else None
             if previous is not None:
                 header = _parse_yaml_raw(path, previous).get("capture_selection")
+                if normalized_yaml.is_native_latest(path, implementation) and header is None:
+                    continue
                 if header and _capture_release_sort_key(header["version"]) > _capture_release_sort_key(row["version"]):
                     continue
             lineage = [{"path": row["source"], **source_identity(row["source"].removeprefix(capture_sources.STORE + "/"))}]
@@ -2440,6 +2476,8 @@ def source_identity(relative: str) -> dict:
     """Classify a logical source filename without decoding historical YAML."""
     path = Path(relative)
     parts = path.parts
+    if len(parts) == 3 and parts[0] == "families" and normalized_yaml.is_native_latest(path):
+        return {"family": parts[1], "implementation": "dynamo_v2", "version": normalized_yaml.NATIVE_LATEST_LABEL, "kind": "native-latest"}
     match = CAPTURE_DIRECTORY_RE.fullmatch(path.stem)
     return {
         "family": parts[1] if len(parts) >= 3 and parts[0] == "families" else None,
@@ -2465,7 +2503,11 @@ def selected_materialization_store(root: Path, captures: list[str]) -> tuple[Sto
             versions = [row["version"] for row in rows if row["implementation"] == implementation]
             if not versions:
                 raise ValueError(f"no captures for {implementation}")
-            targets[implementation] = max(versions, key=_capture_release_sort_key)
+            if normalized_yaml.NATIVE_LATEST_LABEL in versions:
+                if set(versions) != {normalized_yaml.NATIVE_LATEST_LABEL}:
+                    raise ValueError("native latest cannot mix with sealed Dynamo v2 selections")
+            else:
+                targets[implementation] = max(versions, key=_capture_release_sort_key)
         resources, source_data = [], {}
         for name, data in capture_sources.authored_sources(checkout):
             source_data[name.removeprefix(capture_sources.STORE + "/")] = data
@@ -2510,7 +2552,7 @@ def selected_materialization_store(root: Path, captures: list[str]) -> tuple[Sto
         implementation, version = identity["implementation"], identity["version"]
         if identity["kind"] == "inputs-and-golden" or name.startswith(("executions/", "receipts/")):
             retained[name] = data
-        elif implementation in requested:
+        elif identity["kind"] == "history" and implementation in requested:
             key = _capture_release_sort_key(version)
             if implementation not in latest or key > _capture_release_sort_key(latest[implementation]):
                 latest[implementation] = version
@@ -2552,11 +2594,11 @@ def selected_store(root: Path, resources: list[dict], targets: dict[str, str], *
         source_index.update({row["path"]: row for row in json.loads(lineage_path.read_bytes())})
     chosen = []
     if preselected:
-        chosen.extend(resource for resource in resources if resource["kind"] == "history")
+        chosen.extend(resource for resource in resources if resource["kind"] in {"history", "native-latest"})
     for implementation, version in (() if preselected else targets.items()):
         families = {}
         for resource in resources:
-            if resource.get("implementation") != implementation:
+            if resource["kind"] != "history" or resource.get("implementation") != implementation:
                 continue
             if _capture_release_sort_key(resource["version"]) > _capture_release_sort_key(version):
                 continue
@@ -2611,12 +2653,18 @@ def selected_store(root: Path, resources: list[dict], targets: dict[str, str], *
             raw = documents[resource["path"]]
             authored_sources[resource["family"]] = raw
             families[resource["family"]] = _validate_family(root / resource["path"], normalized_yaml.expand_family(raw))
-    histories = {}
+    histories, native_latest = {}, {}
     for resource in local:
-        if resource["kind"] != "history":
+        if resource["kind"] not in {"history", "native-latest"}:
             continue
         name, implementation, version = resource["family"], resource["implementation"], resource["version"]
         path = root / resource["path"]
+        if normalized_yaml.is_native_latest(path, implementation):
+            document = normalized_yaml.expand_snapshot(documents[resource["path"]], authored_sources[name],
+                                                      native_latest=True)
+            _validate_complete_snapshot(path, document, families[name], implementation, None)
+            native_latest[name] = {key: row["value"] for key, row in document["records"].items()}
+            continue
         document = normalized_yaml.expand_snapshot(documents[resource["path"]], authored_sources[name])
         _validate_complete_snapshot(path, document, families[name], implementation, version)
         for record in document["records"].values():
@@ -2631,7 +2679,7 @@ def selected_store(root: Path, resources: list[dict], targets: dict[str, str], *
         histories[name, implementation] = History(families[name], implementation, {capture_id: capture}, path.parent,
                                                   {capture_id: path}, {capture_id: records}, {capture_id: members},
                                                   {capture_id: {key for key, row in document["records"].items() if row.get("suppress_inherited_from")}})
-    return Store(root, families, histories)
+    return Store(root, families, histories, native_latest=native_latest)
 
 
 def materialize_store(
@@ -2712,13 +2760,13 @@ def materialize_store(
                 _case_document(golden_metadata, family_name, case_key, case["golden"]),
             )
 
-    def add_capture_state(directory: str, history: History, state: dict) -> None:
-        family_name = history.family.name
+    def add_capture_state(directory: str, family: Family, implementation: str, state: dict) -> None:
+        family_name = family.name
         for case_id, change in sorted(state.items()):
-            case = history.family.cases[case_id]
+            case = family.cases[case_id]
             if directory == current_capture_id and (
                 case["lifecycle"] != "active"
-                or history.implementation == "dynamo_v2" and case["scenario"] in capture_stimulus.V1_SPLIT_SCENARIOS
+                or implementation == "dynamo_v2" and case["scenario"] in capture_stimulus.V1_SPLIT_SCENARIOS
             ):
                 continue
             # Captures retain their original labels as evidence. Current views
@@ -2736,13 +2784,16 @@ def materialize_store(
             if relative not in written:
                 add_document(directory, family_name, case_key, document)
 
+    for family_name, records in sorted(store.native_latest.items()):
+        add_capture_state("dynamo_v2-current", store.families[family_name], "dynamo_v2", records)
+
     capture_ids_by_implementation: dict[str, set[str]] = {}
     for (family_name, _implementation), history in sorted(store.histories.items()):
         capture_ids_by_implementation.setdefault(history.implementation, set()).update(
             history.captures
         )
         for capture_id, state in history.iter_resolved_snapshots(selected_capture_ids):
-            add_capture_state(capture_id, history, state)
+            add_capture_state(capture_id, history.family, history.implementation, state)
 
     # The YAML store remains sparse: a release with no changed family output has
     # no checkpoint file. Consumers still need a complete directory for the
@@ -2798,7 +2849,7 @@ def materialize_store(
                 if target_id == current_capture_id:
                     state = {case_id: change for case_id, change in state.items()
                              if history.family.cases[case_id]["lifecycle"] == "active"}
-                add_capture_state(target_id, history, state)
+                add_capture_state(target_id, history.family, history.implementation, state)
 
     _write_materialized_documents(documents)
 

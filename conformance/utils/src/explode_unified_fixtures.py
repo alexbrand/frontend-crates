@@ -32,12 +32,13 @@ import yaml
 import yaml_fast
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from dynamo_version import compact_capture_origin, validate_capture_provenance  # noqa: E402
+from dynamo_version import compact_capture_origin, source_fingerprint, validate_capture_provenance  # noqa: E402
 from gen_unified_golden import build_cases  # noqa: E402
 from capture_stimulus import _without_synthetic_finish_step, capture_input  # noqa: E402
 from unified_taxonomy import numbered_id  # noqa: E402
 import unified_history  # noqa: E402
 import capture_sources
+import publish_current_capture
 from unified_tools import unified_tools
 
 CONF = Path(__file__).resolve().parents[2]   # <repo>/conformance
@@ -307,10 +308,34 @@ def append_authored_inputs():
     return owner(CONF / "fixtures-unified-v2", append)
 
 
+def native_latest_observations(feed):
+    if feed.get("capture_provenance", {}).get("source_sha256") != source_fingerprint(REPO):
+        raise ValueError("native latest capture feed differs from current parser source")
+    observations = {}
+    for row in feed["cases"]:
+        _key, family, scenario = _case_key(row["id"])
+        if row["family"] != family or row["parser_path"] != "unified":
+            raise ValueError(f"native capture family or route differs from its case: {row['id']}")
+        cases = observations.setdefault(family, {})
+        if scenario in cases:
+            raise ValueError(f"duplicate native latest case: {row['id']}")
+        request = _request_stimulus(row, keep_finish_chunk=_historical_finish_chunk(family, scenario))
+        if row.get("dynamo_error"):
+            outcome = {"error": {"code": "native_parser_error", "detail": row["dynamo_error"]}}
+        elif row.get("dynamo_unavailable"):
+            outcome = {"unavailable": row["dynamo_unavailable"]}
+        else:
+            outcome = {"value": {"assembled": row["dynamo"],
+                                 "chunks": [{"expected": chunk["dynamo"]} for chunk in row["chunks"]]}}
+        cases[scenario] = request, outcome
+    return observations
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--split-only-family", help="materialize authored input and GOLDEN only for a native: false family")
     parser.add_argument("--authored-inputs", action="store_true", help="append independently authored inputs and GOLDEN; preserve existing cases")
+    parser.add_argument("--native-latest", action="store_true", help="replace native Latest YAML from the fresh Rust capture feed")
     args = parser.parse_args()
     if args.authored_inputs:
         print(f"updated {len(append_authored_inputs())} authored input documents")
@@ -319,6 +344,12 @@ def main():
         write_split_only_family(args.split_only_family)
         return
     feed = _load_rust_capture((BUILD / "unified_results.yaml").read_text())
+    if args.native_latest:
+        if feed["schema"] not in {"unified-native-latest/v1", "unified-results/v1"}:
+            raise ValueError("invalid native latest capture feed schema")
+        result = publish_current_capture.replace_native_latest(REPO, native_latest_observations(feed))
+        print(f"updated {len(result)} native Latest capture documents")
+        return
     provenance = validate_capture_provenance(REPO, feed.get("capture_provenance"))
     caps = {}
     for impl, fname in (

@@ -321,7 +321,13 @@ def test_historical_finish_chunk_ignores_retired_cases_without_request(tmp_path,
         explode._historical_finish_chunks.cache_clear()
 
 
-def test_current_capture_uses_only_crate_version():
+def test_native_latest_rejects_stale_feed_before_ingestion(monkeypatch):
+    monkeypatch.setattr(explode, "source_fingerprint", lambda _root: "a" * 64)
+    with pytest.raises(ValueError, match="differs from current parser source"):
+        explode.native_latest_observations({"capture_provenance": {"source_sha256": "b" * 64}})
+
+
+def test_historical_capture_uses_only_crate_version():
     label = "0.9.7+source." + "a" * 64
     assert explode._canonical_dynamo_capture_version({"label": label, "crate_version": "0.9.7"}) == "0.9.7"
     assert provenance_release_version(label) == "0.9.7"

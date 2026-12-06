@@ -125,13 +125,19 @@ if any('extract_fixtures.py' in value for value in sys.argv):
     result = subprocess.run(["bash", "conformance/utils/regenerate_unified.sh"], cwd=ROOT, env=environment, capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
     commands = [json.loads(line) for line in log.read_text().splitlines()]
-    materializations = [row for row in commands if "--materialize" in row["args"]]
-    assert len(materializations) == 2
-    assert commands.index(materializations[0]) < next(i for i, row in enumerate(commands) if row["tool"] == "cargo")
+    before, after = (i for i, row in enumerate(commands) if "--materialize" in row["args"])
+    assert "latest:dynamo_v2" not in commands[before]["args"]
+    assert "latest:dynamo_v2" in commands[after]["args"]
+    render = next(i for i, row in enumerate(commands) if row["tool"] == "cargo")
+    capture, = (i for i, row in enumerate(commands) if "--native-latest" in row["args"])
+    assert commands[capture]["args"] == ["conformance/utils/src/explode_unified_fixtures.py", "--native-latest"]
+    assert before < render < capture < after
     for row in commands:
         if row["tool"] == "cargo":
             assert row["fixtures"].startswith(str(tmp_path))
-        if any(name in row["args"] for name in ("conformance/utils/src/package_fixtures.py", "conformance/utils/src/viewer_catalog.py")):
+        assert "conformance/utils/src/package_fixtures.py" not in row["args"]
+        assert "--validate" not in row["args"]
+        if "conformance/utils/src/viewer_catalog.py" in row["args"]:
             assert "--unified-only" in row["args"]
 
 

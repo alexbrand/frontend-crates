@@ -18,7 +18,6 @@ import yaml
 
 import capture_sources as sources
 import capture_stimulus
-import dynamo_version
 from capture_versions import capture_release_sort_key
 import unified_archives
 import unified_history
@@ -150,144 +149,82 @@ def recover(root, history):
     return recovered
 
 
-def require_current_records(records, family, origin, implementation, version):
-    active = {key for key, case in family.cases.items() if case["lifecycle"] == "active"}
-    if set(records) != active:
-        raise ValueError("latest refresh must cover every active case exactly once")
-    for case_id, record in records.items():
-        document = record["document"]
-        if document.get("capture_origin") != origin or document.get("captured_with", {}).get(implementation) != version:
-            raise ValueError("latest record source differs from the validated producer")
-        if record["stimulus"].get("semantic_sha256") != unified_history._request_digest(family.cases[case_id]["request"]):
-            raise ValueError("latest record request differs from current authored input")
-
-
-def refresh_unpublished_latest(root: Path, loose: Path, provenance: dict) -> list[dict]:
-    """Refresh only current candidate YAML; retained release evidence is immutable."""
-    origin = dynamo_version.validate_capture_provenance(root, provenance)
-    if provenance["kind"] != "unpublished":
-        raise ValueError("latest replacement requires an explicitly unpublished producer")
-    version = origin["crate_version"]
-    directory = f"dynamo_v2-{version}"
+def replace_native_latest(root: Path, observations: dict) -> list[dict]:
+    """Replace native latest observations in one transaction."""
+    root = root.resolve()
     store_root = root / sources.STORE
-    expected_families = {row["family"] for row in sources.current(root)["captures"]
-                         if row["surface"] == "unified" and row["implementation"] == "dynamo_v2"}
-    incoming_families = {path.name for path in (loose / directory).iterdir() if path.is_dir()}
-    if incoming_families != expected_families:
-        raise ValueError("latest refresh family set differs from the canonical native captures")
     with unified_history._store_read_lock(store_root):
-        store = unified_history.load_authored_store(store_root)
-        authored_sources = {family.path: family.path.read_bytes() for family in store.families.values()}
-    with tempfile.TemporaryDirectory(prefix=".latest-refresh-", dir=store_root.parent) as temporary:
-        temporary = Path(temporary)
-        shutil.copytree(loose / directory, temporary / directory)
-        unified_history._update_from_loose(
-            store, temporary, complete_snapshot=True,
-            required_capture_dirs={directory},
-        )
-        pairs, results = [], []
-        adapter = None
-        fingerprints = {path: sources.digest(data) for path, data in authored_sources.items()}
-        for (family, implementation), capture in store.histories.items():
-            target = root / sources.latest_path("unified", family, implementation)
-            require_current_records(capture.resolve(directory), store.families[family], origin, implementation, version)
-            previous = target.read_bytes()
-            authored_path = store.families[family].path
-            authored_storage = unified_history._parse_yaml_raw(authored_path, authored_sources[authored_path])
-            prior_snapshot = normalized_yaml.expand_snapshot(
-                unified_history._parse_yaml_raw(target, previous), authored_storage)
-            if prior_snapshot.get("execution_proof") or prior_snapshot.get("historical_evidence"):
-                raise ValueError("latest refresh cannot rebind retained root execution evidence")
-            fingerprints[target] = sources.digest(previous)
-            selection = json.loads(previous.split(b"\n", 1)[0].removeprefix(b"capture_selection: "))
-            if capture_release_sort_key(version) < capture_release_sort_key(selection["version"]):
-                raise ValueError("latest refresh cannot move to an older producer version")
-            unified_history._validate_complete_snapshot(
-                target, prior_snapshot, store.families[family], implementation, selection["version"])
-            document = capture.complete_snapshot(directory)
-            logical = f"{sources.STORE}/families/{family}/{directory}.yaml"
-            for case_id, retained in prior_snapshot["records"].items():
-                incoming = document["records"].get(case_id)
-                case = store.families[family].cases.get(case_id)
-                if retained["member"] != selection["source"] or incoming is None or case is None:
-                    raise ValueError("latest refresh cannot replace retained requests or omit observations")
-                before, _ = unified_history.materialized_record(case, retained["value"])
-                measured, _ = unified_history.materialized_record(case, incoming["value"])
-                if not unified_history.typed_equal(before.get("capture_input"), measured.get("capture_input")):
-                    raise ValueError("latest refresh cannot replace retained requests")
-                preserved = copy.deepcopy(retained)
-                preserved["member"] = logical
-                active = preserved["value"]["document"].get("record_metadata", {}).get("verified_recapture")
-                if active is None and unified_history.typed_equal(before, measured):
-                    document["records"][case_id] = preserved
+        targets = {path.parent.name: path for path in sources.latest_unified_paths(root)
+                   if normalized_yaml.is_native_latest(path)}
+        if observations.keys() != targets.keys():
+            raise ValueError("native latest capture family set differs from the canonical native captures")
+        original = {root / name: data for name, data in sources.authored_sources(root)}
+        authored = {path: unified_history._parse_yaml_raw(path, data) for path, data in original.items()}
+        families = unified_history._load_families_unlocked(store_root, raw_documents=authored)
+        original.update({path: sources.read(root, path.relative_to(root).as_posix()) for path in targets.values()})
+    pairs, results = [], []
+    with tempfile.TemporaryDirectory(prefix=".native-latest-", dir=store_root.parent) as temporary:
+        for family_name, captures in sorted(observations.items()):
+            family = families[family_name]
+            target = targets[family_name]
+            previous = original[target]
+            records = {}
+            captures = captures.copy()
+            for case_id, case in family.cases.items():
+                if case["lifecycle"] != "active" or case["scenario"] in capture_stimulus.V1_SPLIT_SCENARIOS:
                     continue
-                if adapter is None:
-                    adapter = sources.digest(sources.encoded([
-                        sources.identity(path, sources.read(root, path)) for path in (
-                            "conformance/tests/unified_render.rs", "conformance/tests/common/unified_capture.rs",
-                            "conformance/tests/common/mod.rs",
-                        )
-                    ]))
-                supplement = {
-                    "result": measured,
-                    "provenance": {**origin, "implementation": implementation, "version": version,
-                                   "adapter_sha256": adapter,
-                                   "job_sha256": sources.digest(sources.encoded(measured["capture_input"]))},
-                    "resolution": "fresh_execution",
-                }
-                if active is not None and unified_history.typed_equal(active, supplement):
-                    capture_stimulus.select_peer_observation(
-                        {**before, **preserved["value"]["document"]["record_metadata"]},
-                        case["request"], implementation=implementation, version=version,
-                    )
-                    document["records"][case_id] = preserved
-                    continue
-                metadata = preserved["value"]["document"].setdefault("record_metadata", {})
-                if active is not None:
-                    archive = metadata.setdefault("verified_recaptures", [])
-                    if not any(unified_history.typed_equal(active, item) for item in archive):
-                        archive.append(active)
-                metadata["verified_recapture"] = supplement
-                original = {**before, **metadata}
-                capture_stimulus.select_peer_observation(original, case["request"],
-                                                        implementation=implementation, version=version)
-                document["records"][case_id] = preserved
-            unified_history._validate_complete_snapshot(target, document, store.families[family], implementation, version)
-            lineage = copy.deepcopy(selection["lineage"])
-            if not any(row["path"] == logical for row in lineage):
-                lineage.append({"path": logical, **unified_history.source_identity(logical.removeprefix(sources.STORE + "/"))})
-            row = {"source": logical, "surface": "unified", "mode": "unified", "family": family,
-                   "implementation": implementation, "version": version}
-            data = sources.selected_bytes(unified_history.dump_yaml(document).encode(), row, lineage,
-                authored=store.families[family].document, authored_storage=authored_storage)
-            candidate = temporary / f"{family}.yaml"
-            candidate.write_bytes(data)
-            pairs.append((candidate, target))
-            results.append({"family": family, "implementation": implementation, "version": version, "refreshed_latest": True})
+                measured = captures.pop(case["scenario"], None)
+                if measured is None:
+                    raise ValueError(f"native latest missing active case {family_name}/{case_id}")
+                request, observation = measured
+                if not unified_history.typed_equal(request, case["request"]):
+                    raise ValueError(f"native latest request differs from authored case {family_name}/{case_id}")
+                records[case_id] = {"value": {
+                    "case_key": case["display_id"],
+                    "document": {"mode": "unified", "record_metadata": {"parser_path": "unified"}},
+                    "stimulus": {"inline": case["request"],
+                                 "semantic_sha256": normalized_yaml.request_digest(case["request"])},
+                    "observation": observation,
+                }}
+            if captures:
+                raise ValueError(f"native latest contains unknown generated scenarios: {family_name}/{sorted(captures)}")
+            snapshot = {"schema_version": 2, "document": {"mode": "unified"}, "records": records}
+            encoded = normalized_yaml.encode_snapshot(snapshot, authored[family.path], native_latest=True)
+            expanded = normalized_yaml.expand_snapshot(encoded, authored[family.path], native_latest=True)
+            unified_history._validate_complete_snapshot(target, expanded, family, "dynamo_v2", None)
+            candidate = Path(temporary) / f"{family_name}.yaml"
+            payload = unified_history.dump_yaml(encoded).encode()
+            if payload != previous:
+                candidate.write_bytes(payload)
+                pairs.append((candidate, target))
+                results.append({"family": family_name, "implementation": "dynamo_v2", "refreshed_latest": True})
         with ExitStack() as locks:
-            for family, implementation in sorted(store.histories):
-                locks.enter_context(capture_lock(root, family, implementation, "unified"))
+            for family in sorted(observations):
+                locks.enter_context(capture_lock(root, family, "dynamo_v2", "unified"))
             locks.enter_context(unified_history._store_mutation_lock(store_root))
-            for path, expected in fingerprints.items():
-                if sources.digest(path.read_bytes()) != expected:
+            locks.enter_context(sources.current_capture_lock(root, exclusive=True))
+            if sources.pending_updates(root):
+                raise ValueError("capture publication is pending; recover before replacing native Latest")
+            current_targets = {path for path in sources.latest_unified_paths(root) if normalized_yaml.is_native_latest(path)}
+            if current_targets != set(targets.values()):
+                raise ValueError("native capture families changed during refresh")
+            for path, expected in original.items():
+                if sources.read(root, path.relative_to(root).as_posix()) != expected:
                     raise ValueError("current capture or authored inputs changed during refresh")
-            unified_history.publish_paths_transactionally(pairs, backup_parent=store_root.parent)
-        return results
+            if pairs:
+                unified_history.publish_paths_transactionally(pairs, backup_parent=store_root.parent)
+    return results
 
 
 def publish_loose(root: Path, history: Path, loose: Path) -> list[dict]:
     """Use the existing capture importer, then archive each newly recorded snapshot."""
     recover(root, history)
-    feed_path = loose / "unified_results.yaml"
-    if feed_path.is_file():
-        provenance = unified_history.load_yaml(feed_path).get("capture_provenance", {})
-        if provenance.get("kind") == "unpublished":
-            return refresh_unpublished_latest(root, loose, provenance)
     current = sources.current(root)
-    previous = {row["source"]: row for row in current["captures"] if row["surface"] == "unified"}
+    previous = {row["source"]: row for row in current["captures"] if row["surface"] == "unified"
+                and row["version"] != normalized_yaml.NATIVE_LATEST_LABEL}
     results = []
     with sources.unified_view(root) as view:
-        implementations = sorted({row["implementation"] for row in current["captures"] if row["surface"] == "unified"})
+        implementations = sorted({row["implementation"] for row in previous.values()})
         store, _ = unified_history.selected_materialization_store(view, [f"latest:{implementation}" for implementation in implementations])
         updated = unified_history._update_from_loose(store, loose, complete_snapshot=False)
         if updated is None:
@@ -348,9 +285,13 @@ def publish(root: Path, history: Path, capture: Path, family: str, implementatio
         selected = sources.selected_bytes(data, row, lineage,
                                           authored=authored.document, authored_storage=authored_storage)
         previous_data = sources.read(root, path) if target.exists() else None
-        previous_selection = json.loads(previous_data.split(b"\n", 1)[0].removeprefix(b"capture_selection: ")) if previous_data else None
+        native_latest = (normalized_yaml.is_native_latest(target, implementation) and previous_data is not None
+                         and normalized_yaml.has_native_latest_header(previous_data))
+        previous_selection = (json.loads(previous_data.split(b"\n", 1)[0].removeprefix(b"capture_selection: "))
+                              if previous_data and not native_latest else None)
         if previous_selection and previous_selection["version"] == version:
-            previous_document = unified_history._parse_yaml(target, previous_data.split(b"\n", 1)[1])
+            previous_document = unified_history._parse_yaml(target, previous_data)
+            previous_document.pop(sources.SELECTION)
             comparable = sources.independent_snapshot(document, authored.document, source_member=logical)
             previous_comparable = sources.independent_snapshot(previous_document, authored.document, source_member=logical)
             if not unified_history.typed_equal(previous_comparable, comparable):
@@ -389,7 +330,8 @@ def publish(root: Path, history: Path, capture: Path, family: str, implementatio
                 if not unified_history.typed_equal(original, proposed):
                     raise ValueError("frozen historical capture differs from the proposed records")
                 return {"archived": False, "current_advanced": False}
-        advanced = previous_selection is None or release_order(version, mode) > release_order(previous_selection["version"], mode)
+        advanced = not native_latest and (previous_selection is None
+                     or release_order(version, mode) > release_order(previous_selection["version"], mode))
         compressed = unified_archives.capture_archive_bytes({logical: data})
         group = sources.digest(sources.encoded(row) + data)
         archive_name = f"additions/{group}/{sources.digest(compressed)}.tar.gz"
@@ -471,9 +413,13 @@ def reconcile(root, history):
         with capture_lock(root, family, implementation, mode):
             if list(path.parent.glob(".capture-update-*.json")):
                 raise ValueError("capture publication is pending; recover before reconciliation")
-            if path.exists() and path.read_bytes().startswith(b"capture_selection: "):
-                selection = json.loads(path.read_bytes().split(b"\n", 1)[0].removeprefix(b"capture_selection: "))
-                if release_order(selection["version"], mode) > release_order(descriptor["selection"]["version"], mode):
+            if path.exists():
+                previous = path.read_bytes()
+                if previous.startswith(b"capture_selection: "):
+                    selection = json.loads(previous.split(b"\n", 1)[0].removeprefix(b"capture_selection: "))
+                    if release_order(selection["version"], mode) > release_order(descriptor["selection"]["version"], mode):
+                        continue
+                elif normalized_yaml.is_native_latest(path, implementation) and normalized_yaml.has_native_latest_header(previous):
                     continue
             authored = retained_authored(root, history, family)
             atomic_write(path, sources.selected_bytes(data, descriptor["selection"], descriptor["lineage"],

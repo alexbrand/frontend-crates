@@ -34,8 +34,9 @@ def normalize(root: Path, *, check: bool = False) -> dict:
             captures = {}
             for path in sorted(paths):
                 raw = history._parse_yaml_raw(path, path.read_bytes())
-                capture = normalized.expand_snapshot(raw, original)
-                captures[path] = capture
+                native_latest = normalized.is_native_latest(path) and sources.SELECTION not in raw
+                capture = normalized.expand_snapshot(raw, original, native_latest=native_latest)
+                captures[path] = capture, native_latest
                 records += len(capture["records"])
                 frozen.extend(record["value"]["stimulus"]["inline"] for record in capture["records"].values()
                               if "inline" in record["value"]["stimulus"])
@@ -44,11 +45,15 @@ def normalize(root: Path, *, check: bool = False) -> dict:
                 raise ValueError("authored normalization changed a case")
             family = history._validate_family(authored_path, normalized.expand_family(encoded))
             encoded_documents = {authored_path: history.dump_yaml(encoded).encode()}
-            for path, capture in captures.items():
-                compact = normalized.encode_snapshot(capture, encoded)
-                expanded = normalized.expand_snapshot(compact, encoded)
+            for path, (capture, native_latest) in captures.items():
+                compact = normalized.encode_snapshot(capture, encoded, native_latest=native_latest)
+                expanded = normalized.expand_snapshot(compact, encoded, native_latest=native_latest)
                 if not typed_equal(capture, expanded):
                     raise ValueError(f"normalization changed a resolved capture: {path}")
+                if native_latest:
+                    history._validate_complete_snapshot(path, expanded, family, path.stem, None)
+                    encoded_documents[path] = history.dump_yaml(compact).encode()
+                    continue
                 selection = compact.pop(sources.SELECTION)
                 history._validate_complete_snapshot(path, {**expanded, sources.SELECTION: selection}, family,
                                                    selection["implementation"], selection["version"])

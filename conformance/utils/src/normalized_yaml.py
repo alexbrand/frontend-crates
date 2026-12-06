@@ -6,12 +6,26 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
 from collections import Counter
+from pathlib import PurePosixPath
 
 from viewer_codec import canonical_typed, typed_equal
 
 SCHEMA = 3
 PRODUCER_FIELDS = {"captured_with", "capture_origin"}
+NATIVE_LATEST = "dynamo_v2.yaml"
+NATIVE_LATEST_LABEL = "main"
+NATIVE_LATEST_SCHEMA_HEADER = re.compile(rb"^schema_version: " + str(SCHEMA).encode() + rb"\r?$", re.MULTILINE)
+
+
+def is_native_latest(path, implementation="dynamo_v2"):
+    return implementation == "dynamo_v2" and PurePosixPath(path).name == NATIVE_LATEST
+
+
+def has_native_latest_header(data: bytes) -> bool:
+    # A conflicted sealed file can still contain its original schema declaration.
+    return not data.startswith((b"capture_selection: ", b"<<<<<<<")) and bool(NATIVE_LATEST_SCHEMA_HEADER.search(data))
 
 
 def _key(value):
@@ -145,32 +159,49 @@ def encode_family(document, frozen_requests=()):
             "tools": tools, "requests": encoded, "cases": cases}
 
 
-def expand_snapshot(document, authored):
+def expand_snapshot(document, authored, *, native_latest=False):
     if document.get("schema_version") != SCHEMA:
+        if native_latest:
+            raise ValueError("invalid native latest capture schema")
         return document
-    _fields(document, {"schema_version", "provenance", "document", "origins", "producers", "contexts", "record_defaults", "records"},
-            {"capture_selection", "execution_proof", "historical_evidence"})
+    required = {"schema_version", "document", "contexts", "record_defaults", "records"}
+    if native_latest:
+        _fields(document, required)
+        _fields(document["document"], {"mode"})
+        if document["document"]["mode"] != "unified":
+            raise ValueError("native latest capture mode must be unified")
+        for context in document["contexts"].values():
+            _fields(context, {"mode", "record_metadata"})
+            _fields(context["record_metadata"], {"parser_path"})
+            if context["mode"] != "unified" or context["record_metadata"]["parser_path"] != "unified":
+                raise ValueError("native latest requires a UnifiedParser observation")
+    else:
+        _fields(document, required | {"provenance", "origins", "producers"},
+                {"capture_selection", "execution_proof", "historical_evidence"})
     if type(document["schema_version"]) is not int:
         raise ValueError("invalid normalized capture schema")
     requests = expand_requests(authored)
-    origins = document["origins"]
-    provenance = copy.deepcopy(document["provenance"])
-    if "origin" in provenance:
-        provenance["origin"] = _reference(origins, provenance["origin"])
-    defaults = _fields(document["record_defaults"], {"member", "producer", "context"})
+    provenance = None if native_latest else copy.deepcopy(document["provenance"])
+    if not native_latest and "origin" in provenance:
+        provenance["origin"] = _reference(document["origins"], provenance["origin"])
+    defaults = _fields(document["record_defaults"], {"context"} if native_latest else {"member", "producer", "context"})
     records = {}
     for identity, stored in document["records"].items():
-        _fields(stored, {"case_key"}, {"request", "stimulus", "output", "error", "unavailable", "producer", "context", "member", "suppress_inherited_from"})
+        record_fields = {"context", "output", "error", "unavailable"}
+        if native_latest:
+            _fields(stored, {"case_key", "request"}, record_fields)
+        else:
+            _fields(stored, {"case_key"}, record_fields | {"request", "stimulus", "producer", "member", "suppress_inherited_from"})
         if ("request" in stored) == ("stimulus" in stored):
             raise ValueError("normalized record needs exactly one stimulus")
         states = set(stored) & {"output", "error", "unavailable"}
         if len(states) != 1:
             raise ValueError("normalized record needs exactly one observation")
-        producer = _reference(document["producers"], stored.get("producer", defaults["producer"]))
+        producer = {} if native_latest else _reference(document["producers"], stored.get("producer", defaults["producer"]))
         if set(producer) - PRODUCER_FIELDS:
             raise ValueError("unknown normalized producer field")
         if "capture_origin" in producer and producer["capture_origin"] is not None:
-            producer["capture_origin"] = _reference(origins, producer["capture_origin"])
+            producer["capture_origin"] = _reference(document["origins"], producer["capture_origin"])
         context = _reference(document["contexts"], stored.get("context", defaults["context"]))
         if not isinstance(context, dict):
             raise ValueError("normalized context must be a mapping")
@@ -179,21 +210,25 @@ def expand_snapshot(document, authored):
         stimulus = ({"inline": _reference(requests, stored["request"]), "semantic_sha256": stored["request"]}
                     if "request" in stored else copy.deepcopy(stored["stimulus"]))
         state = next(iter(states))
+        if native_latest and state != "output":
+            _fields(stored[state], {"code"}, {"detail", "message"})
         value = {"case_key": stored["case_key"], "document": {**context, **producer}, "stimulus": stimulus,
                  "observation": {"value" if state == "output" else state: copy.deepcopy(stored[state])}}
-        wrapped = {"member": stored.get("member", defaults["member"]), "value": value}
+        wrapped = {"value": value}
+        if not native_latest:
+            wrapped["member"] = stored.get("member", defaults["member"])
         if "suppress_inherited_from" in stored:
             wrapped["suppress_inherited_from"] = stored["suppress_inherited_from"]
         records[identity] = wrapped
     return {**{key: copy.deepcopy(value) for key, value in document.items() if key not in {"origins", "producers", "contexts", "record_defaults", "records"}},
-            "schema_version": 2, "provenance": provenance, "records": records}
+            "schema_version": 2, **({"provenance": provenance} if not native_latest else {}), "records": records}
 
 
-def encode_snapshot(document, authored):
+def encode_snapshot(document, authored, *, native_latest=False):
     requests = expand_requests(authored)
     origins = {}; producers = {}; contexts = {}; records = {}
-    provenance = copy.deepcopy(document["provenance"])
-    if "origin" in provenance:
+    provenance = None if native_latest else copy.deepcopy(document["provenance"])
+    if not native_latest and "origin" in provenance:
         provenance["origin"] = _intern(origins, provenance["origin"], "origin_")
     for identity, wrapped in document["records"].items():
         value = wrapped["value"]; metadata = value["document"]
@@ -201,8 +236,13 @@ def encode_snapshot(document, authored):
         if "capture_origin" in producer and producer["capture_origin"] is not None:
             producer["capture_origin"] = _intern(origins, producer["capture_origin"], "origin_")
         context = {key: copy.deepcopy(value) for key, value in metadata.items() if key not in PRODUCER_FIELDS}
-        stored = {"case_key": value["case_key"], "member": wrapped["member"],
-                  "producer": _intern(producers, producer, "producer_"), "context": _intern(contexts, context, "context_")}
+        stored = {"case_key": value["case_key"]}
+        if native_latest:
+            if producer or set(wrapped) != {"value"}:
+                raise ValueError("native latest record carries release provenance")
+        else:
+            stored.update(member=wrapped["member"], producer=_intern(producers, producer, "producer_"))
+        stored["context"] = _intern(contexts, context, "context_")
         stimulus = value["stimulus"]
         if set(stimulus) == {"inline", "semantic_sha256"} and stimulus["semantic_sha256"] == request_digest(stimulus["inline"]):
             digest = stimulus["semantic_sha256"]
@@ -216,12 +256,13 @@ def encode_snapshot(document, authored):
         if "suppress_inherited_from" in wrapped:
             stored["suppress_inherited_from"] = wrapped["suppress_inherited_from"]
         records[identity] = stored
+    default_fields = ("context",) if native_latest else ("member", "producer", "context")
     defaults = {field: Counter(record[field] for record in records.values()).most_common(1)[0][0]
-                for field in ("member", "producer", "context")}
+                for field in default_fields}
     for record in records.values():
         for field, value in defaults.items():
             if record[field] == value:
                 del record[field]
     return {**{key: copy.deepcopy(value) for key, value in document.items() if key not in {"schema_version", "provenance", "records"}},
-            "schema_version": SCHEMA, "provenance": provenance, "origins": origins, "producers": producers,
+            "schema_version": SCHEMA, **({} if native_latest else {"provenance": provenance, "origins": origins, "producers": producers}),
             "contexts": contexts, "record_defaults": defaults, "records": records}
