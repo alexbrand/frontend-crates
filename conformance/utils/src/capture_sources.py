@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -230,6 +231,11 @@ def selected_bytes(data: bytes, row: dict, lineage: list[dict], *, authored: dic
     return b"capture_selection: " + encoded(selection).rstrip(b"\n") + b"\n" + body
 
 
+def reject_sealed_native_latest(path: Path, data: bytes) -> None:
+    if re.search(rb"""(?m)^["']?capture_selection["']?[ \t]*:""", data):
+        raise ValueError(f"Dynamo v2 Latest requires versionless YAML without capture_selection: {path}")
+
+
 def current(root: Path) -> dict:
     if pending_updates(root):
         raise ValueError("capture publication is pending; run publish_current_capture.py --recover")
@@ -240,8 +246,8 @@ def current(root: Path) -> dict:
             raise ValueError("capture publication is pending; run publish_current_capture.py --recover")
         name = path.relative_to(root).as_posix()
         data = read(root, name)
-        # Sealed snapshots use the release reader during the storage migration.
-        if normalized_yaml.is_native_latest(path) and normalized_yaml.has_native_latest_header(data):
+        if normalized_yaml.is_native_latest(path):
+            reject_sealed_native_latest(path, data)
             captures.append({**identity(name, data), "source": name, "version": normalized_yaml.NATIVE_LATEST_LABEL,
                              "surface": "unified", "mode": "unified", "family": path.parent.name,
                              "implementation": path.stem})

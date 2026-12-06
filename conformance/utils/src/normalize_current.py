@@ -33,8 +33,11 @@ def normalize(root: Path, *, check: bool = False) -> dict:
             frozen = list(normalized.expand_requests(original).values()) if original.get("schema_version") == 3 else []
             captures = {}
             for path in sorted(paths):
-                raw = history._parse_yaml_raw(path, path.read_bytes())
-                native_latest = normalized.is_native_latest(path) and sources.SELECTION not in raw
+                data = path.read_bytes()
+                native_latest = normalized.is_native_latest(path)
+                if native_latest:
+                    sources.reject_sealed_native_latest(path, data)
+                raw = history._parse_yaml_raw(path, data)
                 capture = normalized.expand_snapshot(raw, original, native_latest=native_latest)
                 captures[path] = capture, native_latest
                 records += len(capture["records"])

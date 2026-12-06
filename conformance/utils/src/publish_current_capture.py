@@ -96,6 +96,8 @@ def finish(root, history, journal):
         parent = history if item["owner"] == "history" else root
         target = parent / sources.relative(item["path"])
         if item["owner"] == "current":
+            if normalized_yaml.is_native_latest(target):
+                raise ValueError(f"release publication cannot replace native Dynamo v2 Latest: {target}")
             existing = sources.digest(target.read_bytes()) if target.exists() else None
             if existing not in (pending["previous"], sources.digest(data)):
                 raise ValueError("current YAML changed during pending publication")
@@ -168,6 +170,7 @@ def replace_native_latest(root: Path, observations: dict) -> list[dict]:
             family = families[family_name]
             target = targets[family_name]
             previous = original[target]
+            sources.reject_sealed_native_latest(target, previous)
             records = {}
             captures = captures.copy()
             for case_id, case in family.cases.items():
@@ -281,11 +284,10 @@ def publish(root: Path, history: Path, capture: Path, family: str, implementatio
             lineage.append({"path": member, **identity})
         row = {"source": logical, "surface": mode, "mode": mode, "family": family,
                "implementation": implementation, "version": version}
-        selected = sources.selected_bytes(data, row, lineage,
-                                          authored=authored.document, authored_storage=authored_storage)
         previous_data = sources.read(root, path) if target.exists() else None
-        native_latest = (normalized_yaml.is_native_latest(target, implementation) and previous_data is not None
-                         and normalized_yaml.has_native_latest_header(previous_data))
+        native_latest = normalized_yaml.is_native_latest(target, implementation)
+        if native_latest and previous_data is not None:
+            sources.reject_sealed_native_latest(target, previous_data)
         previous_selection = (json.loads(previous_data.split(b"\n", 1)[0].removeprefix(b"capture_selection: "))
                               if previous_data and not native_latest else None)
         if previous_selection and previous_selection["version"] == version:
@@ -340,6 +342,8 @@ def publish(root: Path, history: Path, capture: Path, family: str, implementatio
         descriptor_name = f"additions/{group}/{sources.digest(descriptor)}.json"
         payloads = [("history", archive_name, compressed), ("history", descriptor_name, descriptor)]
         if advanced:
+            selected = sources.selected_bytes(data, row, lineage,
+                                              authored=authored.document, authored_storage=authored_storage)
             payloads.append(("current", path, selected))
         pending = {"schema": 1, "history_source": str(history.resolve()), "family": family,
                    "implementation": implementation, "mode": mode, "authored": authored_rows,
@@ -412,14 +416,16 @@ def reconcile(root, history):
         with capture_lock(root, family, implementation, mode):
             if list(path.parent.glob(".capture-update-*.json")):
                 raise ValueError("capture publication is pending; recover before reconciliation")
+            if normalized_yaml.is_native_latest(path, implementation):
+                if path.exists():
+                    sources.reject_sealed_native_latest(path, path.read_bytes())
+                continue
             if path.exists():
                 previous = path.read_bytes()
                 if previous.startswith(b"capture_selection: "):
                     selection = json.loads(previous.split(b"\n", 1)[0].removeprefix(b"capture_selection: "))
                     if release_order(selection["version"], mode) > release_order(descriptor["selection"]["version"], mode):
                         continue
-                elif normalized_yaml.is_native_latest(path, implementation) and normalized_yaml.has_native_latest_header(previous):
-                    continue
             authored = retained_authored(root, history, family)
             atomic_write(path, sources.selected_bytes(data, descriptor["selection"], descriptor["lineage"],
                                                      authored=authored, authored_storage=unified_history._parse_yaml_raw(

@@ -29,8 +29,12 @@ def test_latest_unified_records_download_their_selected_complete_snapshot():
         if row["surface"] != "unified":
             continue
         snapshot = unified_history._parse_yaml(ROOT / row["path"], capture_sources.read(ROOT, row["path"]))
-        for case, record in snapshot["records"].items():
-            assert record["member"] == row["source"], (row["path"], case)
+        if normalized_yaml.is_native_latest(row["path"], row["implementation"]):
+            assert row["source"] == row["path"]
+            assert all("member" not in record for record in snapshot["records"].values())
+        else:
+            for case, record in snapshot["records"].items():
+                assert record["member"] == row["source"], (row["path"], case)
 
 
 def test_retained_possessive_captures_keep_their_published_request():
@@ -178,7 +182,19 @@ def test_preserved_history_matches_committed_baseline(history_source):
 
 
 def test_current_unified_preserves_resolved_latest_records(history_source):
-    current = [row for row in capture_sources.current(ROOT)["captures"] if row["surface"] == "unified"]
+    current = []
+    authored = unified_history.load_authored_store(ROOT / capture_sources.STORE)
+    for row in capture_sources.current(ROOT)["captures"]:
+        if row["surface"] != "unified":
+            continue
+        if normalized_yaml.is_native_latest(row["path"], row["implementation"]):
+            path = ROOT / row["path"]
+            assert row["version"] == normalized_yaml.NATIVE_LATEST_LABEL
+            snapshot = unified_history.load_yaml(path)
+            unified_history._validate_complete_snapshot(path, snapshot, authored.families[row["family"]],
+                                                        row["implementation"], None)
+        else:
+            current.append(row)
     with capture_sources.history_view(ROOT, history_source) as view:
         if (view / capture_sources.DATASETS).is_file():
             store = unified_history.load_store(view / capture_sources.STORE)
@@ -219,7 +235,7 @@ def test_current_unified_preserves_resolved_latest_records(history_source):
                 # Refreshed releases can lack an older checkpoint; retained V1
                 # checkpoints additionally preserve their complete primary records.
                 retained = store.histories.get((row["family"], row["implementation"]))
-                if (row["implementation"] == "dynamo_v2" or retained is None
+                if (retained is None
                         or f"{row['implementation']}-{row['version']}" not in retained.captures):
                     continue
             history = store.histories[row["family"], row["implementation"]]

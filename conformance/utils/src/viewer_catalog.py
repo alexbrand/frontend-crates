@@ -575,10 +575,12 @@ def _catalog_document_index(unified_root: Path, *, generation=None) -> tuple[lis
         document = yaml.safe_load(data)
         if not isinstance(document, dict):
             raise ValueError(f"Unified source must contain a mapping: {name}")
-        is_native = normalized_yaml.is_native_latest(name) and capture_sources.SELECTION not in document
+        is_native = normalized_yaml.is_native_latest(name)
+        if is_native:
+            capture_sources.reject_sealed_native_latest(unified_root / name, data)
         source_schema = document.get("schema_version")
-        if source_schema == normalized_yaml.SCHEMA:
-            if "family" in document:
+        if is_native or source_schema == normalized_yaml.SCHEMA:
+            if not is_native and "family" in document:
                 document = normalized_yaml.expand_family(document)
             else:
                 authored_path = unified_root / Path(name).parent / "inputs_and_golden.yaml"

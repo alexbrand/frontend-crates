@@ -45,15 +45,15 @@ def test_current_selection_rejects_source_hashes(tmp_path, qualifier):
     family = tmp_path / sources.STORE / "families/gemma4"
     family.mkdir(parents=True)
     version = "0.9.7" + qualifier
-    row = {"surface": "unified", "family": "gemma4", "implementation": "dynamo_v2",
+    row = {"surface": "unified", "family": "gemma4", "implementation": "vllm_rust",
            "mode": "unified", "version": version,
-           "source": f"{sources.STORE}/families/gemma4/dynamo_v2-{version}.yaml"}
+           "source": f"{sources.STORE}/families/gemma4/vllm_rust-{version}.yaml"}
     body = b"records: {}\n"
     with pytest.raises(ValueError, match="invalid Unified capture version"):
         sources.selected_bytes(body, row, [])
     # Simulate a malformed preexisting header independently of the guarded writer.
     header = {**row, "payload_sha256": sources.digest(body), "lineage": []}
-    (family / "dynamo_v2.yaml").write_bytes(b"capture_selection: " + sources.encoded(header).rstrip(b"\n") + b"\n" + body)
+    (family / "vllm_rust.yaml").write_bytes(b"capture_selection: " + sources.encoded(header).rstrip(b"\n") + b"\n" + body)
     with pytest.raises(ValueError, match="invalid Unified capture version"):
         sources.current(tmp_path)
 
@@ -97,18 +97,18 @@ def test_retained_inventory_requires_capture_evidence(tmp_path):
 
 def test_history_preparation_manifest_hashes_archive_members_in_the_logical_union(tmp_path, monkeypatch):
     history = tmp_path / "history"
-    store = _store(history / sources.STORE)
-    _write_capture(store, "0.5.3", {"text_only": _change("new")})
+    store = _store(history / sources.STORE, implementation="vllm_rust")
+    _write_capture(store, "0.5.3", {"text_only": _change("new")}, implementation="vllm_rust")
     unified_history.archive_versions(store)
     manifest = {"shards": [{"format": "unified-history", "path": "fixtures-unified-v2", "sha256": "stale", "size": 0}]}
     (history / "conformance/fixtures-manifest.json").write_bytes(sources.encoded(manifest))
     root = tmp_path / "current"
     sources.copy_authored(history, root / sources.STORE)
-    captured = unified_history.load_store(store).histories["gemma4", "dynamo_v2"]
-    row = {"surface": "unified", "family": "gemma4", "implementation": "dynamo_v2", "mode": "unified", "version": "0.5.3",
-           "source": sources.STORE + "/families/gemma4/dynamo_v2-0.5.3.yaml"}
-    (root / sources.STORE / "families/gemma4/dynamo_v2.yaml").write_bytes(sources.selected_bytes(
-        unified_history.dump_yaml(captured.complete_snapshot("dynamo_v2-0.5.3")).encode(), row, [], authored=captured.family.document))
+    captured = unified_history.load_store(store).histories["gemma4", "vllm_rust"]
+    row = {"surface": "unified", "family": "gemma4", "implementation": "vllm_rust", "mode": "unified", "version": "0.5.3",
+           "source": sources.STORE + "/families/gemma4/vllm_rust-0.5.3.yaml"}
+    (root / sources.STORE / "families/gemma4/vllm_rust.yaml").write_bytes(sources.selected_bytes(
+        unified_history.dump_yaml(captured.complete_snapshot("vllm_rust-0.5.3")).encode(), row, [], authored=captured.family.document))
     (root / "conformance/fixtures-manifest.json").write_bytes(sources.encoded(manifest))
     monkeypatch.setattr(sources, "publication_input_paths", lambda _root: ["conformance/fixtures-manifest.json"])
     monkeypatch.setattr(sources, "publisher_binary", lambda *_args: Path("/unused-publisher"))
@@ -120,7 +120,7 @@ def test_history_preparation_manifest_hashes_archive_members_in_the_logical_unio
     resources.update({row["path"]: {key: row[key] for key in ("path", "size", "sha256")}
                       for row in unified_archives.inventory(view / sources.STORE)})
     rows = [resources[name] for name in sorted(resources)]
-    assert "families/gemma4/dynamo_v2-0.5.0.yaml" in resources
+    assert "families/gemma4/vllm_rust-0.5.0.yaml" in resources
     shard = json.loads((view / "conformance/fixtures-manifest.json").read_bytes())["shards"][0]
     assert shard["size"] == sum(row["size"] for row in rows)
     assert shard["sha256"] == sources.digest(json.dumps(rows, sort_keys=True, separators=(",", ":")).encode())
@@ -191,7 +191,7 @@ def test_history_rejects_incorrect_or_incomplete_evidence(tmp_path, damage):
 
 
 def test_current_interpretation_never_opens_history(tmp_path, monkeypatch):
-    snapshot = "conformance/fixtures-unified-v2/families/sample/dynamo_v2.yaml"
+    snapshot = "conformance/fixtures-unified-v2/families/sample/vllm_rust.yaml"
     data = b"schema_version: 2\nrecords: {}\n"
     path = tmp_path / snapshot
     path.parent.mkdir(parents=True)
@@ -199,13 +199,13 @@ def test_current_interpretation_never_opens_history(tmp_path, monkeypatch):
     authored = tmp_path / sources.STORE / "families/sample/inputs_and_golden.yaml"
     authored.parent.mkdir(parents=True, exist_ok=True)
     authored.write_bytes(b"cases: {}\n")
-    row = {**sources.identity(snapshot, data), "source": sources.STORE + "/families/sample/dynamo_v2-1.0.0.yaml",
-           "family": "sample", "implementation": "dynamo_v2", "version": "1.0.0", "surface": "unified", "mode": "unified"}
+    row = {**sources.identity(snapshot, data), "source": sources.STORE + "/families/sample/vllm_rust-1.0.0.yaml",
+           "family": "sample", "implementation": "vllm_rust", "version": "1.0.0", "surface": "unified", "mode": "unified"}
     path.write_bytes(sources.selected_bytes(data, row, []))
     data = path.read_bytes()
     monkeypatch.setattr(sources, "verify", lambda *_: pytest.fail("current read attempted history retrieval"))
     with sources.unified_view(tmp_path) as view:
-        assert (view / "families/sample/dynamo_v2-1.0.0.yaml").read_bytes() == data
+        assert (view / "families/sample/vllm_rust-1.0.0.yaml").read_bytes() == data
         assert (view / "families/sample/inputs_and_golden.yaml").read_bytes() == authored.read_bytes()
     path.write_bytes(data + b"corruption: true\n")
     with pytest.raises(ValueError, match="identity mismatch"):
@@ -234,23 +234,27 @@ def test_release_gaps_modes_and_backfills_do_not_change_a_newer_family_capture()
 
 @pytest.fixture
 def split_evidence(tmp_path, monkeypatch):
+    return _split_evidence(tmp_path, monkeypatch, "vllm_rust")
+
+
+def _split_evidence(tmp_path, monkeypatch, implementation):
     monkeypatch.delenv("CONFORMANCE_PUBLICATION_CONTEXT", raising=False)
-    sparse = _store(tmp_path / "sparse")
+    sparse = _store(tmp_path / "sparse", implementation=implementation)
     history = tmp_path / "history"
     migrate_capture_sources.convert_snapshots(sparse, history / sources.STORE, tmp_path)
     root = tmp_path / "code"
     target_store = root / sources.STORE
     shutil.copytree(history / sources.STORE / "families", target_store / "families")
     resources = unified_archives.inventory(history / sources.STORE)
-    resource = next(row for row in resources if row["path"].endswith("dynamo_v2-0.5.2.yaml"))
+    resource = next(row for row in resources if row["path"].endswith(f"{implementation}-0.5.2.yaml"))
     data = unified_archives.read_source(history / sources.STORE, resource)
-    path = "conformance/fixtures-unified-v2/families/gemma4/dynamo_v2.yaml"
+    path = sources.latest_path("unified", "gemma4", implementation)
     (root / path).parent.mkdir(parents=True, exist_ok=True)
     (root / path).write_bytes(data)
     row = {**sources.identity(path, data), "source": sources.STORE + "/" + resource["path"],
-           "family": "gemma4", "implementation": "dynamo_v2", "version": "0.5.2", "mode": "unified", "surface": "unified"}
+           "family": "gemma4", "implementation": implementation, "version": "0.5.2", "mode": "unified", "surface": "unified"}
     lineage = [{"path": sources.STORE + "/" + item["path"], **unified_history.source_identity(item["path"])}
-               for item in resources if item["path"].endswith(".yaml") and "dynamo_v2-" in item["path"]]
+               for item in resources if item["path"].endswith(".yaml") and f"{implementation}-" in item["path"]]
     (root / path).write_bytes(sources.selected_bytes(data, row, lineage))
     digest, size = unified_history.store_digest(history / sources.STORE)
     manifest = history / "conformance/fixtures-manifest.json"
@@ -259,7 +263,7 @@ def split_evidence(tmp_path, monkeypatch):
     pin = pin_history(history)
     (root / sources.PIN).write_bytes(sources.encoded(pin))
     snapshot = unified_history.yaml.load(data, Loader=unified_history.StrictLoader)
-    snapshot["provenance"]["captured_with"]["dynamo_v2"] = "0.5.3"
+    snapshot["provenance"]["captured_with"][implementation] = "0.5.3"
     capture = tmp_path / "complete.yaml"
     capture.write_text(unified_history.dump_yaml(snapshot))
     return root, history, capture, path
@@ -281,10 +285,10 @@ def test_actual_capture_publish_and_recovery_preserve_evidence(split_evidence, m
 
     monkeypatch.setattr(publish_current_capture, "atomic_write", fail)
     if failure_call is None:
-        assert publish_current_capture.publish(root, history, capture, "gemma4", "dynamo_v2", "0.5.3")["current_advanced"]
+        assert publish_current_capture.publish(root, history, capture, "gemma4", "vllm_rust", "0.5.3")["current_advanced"]
     else:
         with pytest.raises(OSError, match="injected"):
-            publish_current_capture.publish(root, history, capture, "gemma4", "dynamo_v2", "0.5.3")
+            publish_current_capture.publish(root, history, capture, "gemma4", "vllm_rust", "0.5.3")
         with pytest.raises(ValueError, match="pending"):
             sources.current(root)
         monkeypatch.setattr(publish_current_capture, "atomic_write", original)
@@ -294,7 +298,7 @@ def test_actual_capture_publish_and_recovery_preserve_evidence(split_evidence, m
     assert unified_history.typed_equal(unified_history.load_yaml(root / path)["records"], sources.independent_snapshot(unified_history.load_yaml(capture), unified_history.load_yaml(root / sources.STORE / "families/gemma4/inputs_and_golden.yaml"), source_member=sources.current(root)["captures"][0]["source"])["records"])
     assert sources.current(root)["captures"][0]["version"] == "0.5.3"
     assert not (root / sources.UPDATE_JOURNAL).exists()
-    assert not publish_current_capture.publish(root, history, capture, "gemma4", "dynamo_v2", "0.5.3")["archived"]
+    assert not publish_current_capture.publish(root, history, capture, "gemma4", "vllm_rust", "0.5.3")["archived"]
 
 
 def test_authored_copy_guard_uses_the_copied_bytes(tmp_path):
@@ -405,18 +409,18 @@ def test_independent_latest_request_survives_authored_edits(split_evidence):
     assert old_request == authored["cases"]["text_only"]["request"]
     authored["cases"]["text_only"]["request"]["input"] = "changed current input"
     family = unified_history._validate_family(authored_path, authored)
-    unified_history._validate_complete_snapshot(root / path, independent, family, "dynamo_v2", "0.5.2")
+    unified_history._validate_complete_snapshot(root / path, independent, family, "vllm_rust", "0.5.2")
     assert old_request["input"] != authored["cases"]["text_only"]["request"]["input"]
 
 
 def test_republishing_unsealed_baseline_is_an_idempotent_backfill(split_evidence, tmp_path):
     root, history, _capture, path = split_evidence
     resource = next(row for row in unified_archives.inventory(history / sources.STORE)
-                    if row["path"].endswith("dynamo_v2-0.5.0.yaml"))
+                    if row["path"].endswith("vllm_rust-0.5.0.yaml"))
     capture = tmp_path / "baseline.yaml"
     capture.write_bytes(unified_archives.read_source(history / sources.STORE, resource))
     before = sources.read(root, path)
-    result = publish_current_capture.publish(root, history, capture, "gemma4", "dynamo_v2", "0.5.0")
+    result = publish_current_capture.publish(root, history, capture, "gemma4", "vllm_rust", "0.5.0")
     assert result == {"archived": False, "current_advanced": False}
     assert sources.read(root, path) == before
     assert not (history / "additions").exists()
@@ -436,13 +440,13 @@ def test_capture_workflow_archives_and_advances_new_loose_capture(split_evidence
     before = (root / path).read_bytes()
     loose = tmp_path / "loose"
     with sources.unified_view(root) as view:
-        store, _targets = unified_history.selected_materialization_store(view, ["latest:dynamo_v2"])
+        store, _targets = unified_history.selected_materialization_store(view, ["latest:vllm_rust"])
         unified_history.materialize_store(view, loose, store=store)
-    capture_directory = loose / "dynamo_v2-0.5.3"
-    (loose / "dynamo_v2-0.5.2").rename(capture_directory)
+    capture_directory = loose / "vllm_rust-0.5.3"
+    (loose / "vllm_rust-0.5.2").rename(capture_directory)
     capture_path = capture_directory / "gemma4/UNIFIED.3-1.yaml"
     document = unified_history.load_yaml(capture_path)
-    document["captured_with"]["dynamo_v2"] = "0.5.3"
+    document["captured_with"]["vllm_rust"] = "0.5.3"
     document.pop("inherited_from", None)
     document["cases"]["UNIFIED.3-1"]["assembled"][0]["text"] = "changed"
     document["cases"]["UNIFIED.3-1"]["chunks"][0]["expected"][0]["text"] = "changed"
@@ -450,7 +454,7 @@ def test_capture_workflow_archives_and_advances_new_loose_capture(split_evidence
 
     result = publish_current_capture.publish_loose(root, history, loose)
     assert result == [{"archived": True, "current_advanced": True,
-                       "source": sources.STORE + "/families/gemma4/dynamo_v2-0.5.3.yaml"}]
+                       "source": sources.STORE + "/families/gemma4/vllm_rust-0.5.3.yaml"}]
     row = sources.current(root)["captures"][0]
     assert row["version"] == "0.5.3"
     assert (root / path).read_bytes() != before
@@ -692,7 +696,7 @@ def test_capture_writer_recovers_process_exit_before_transaction_journal(split_e
     monkeypatch.setattr(publish_current_capture, "atomic_write", crash)
     pid = os.fork()
     if pid == 0:
-        publish_current_capture.publish(root, history, capture, "gemma4", "dynamo_v2", "0.5.3")
+        publish_current_capture.publish(root, history, capture, "gemma4", "vllm_rust", "0.5.3")
         os._exit(0)
     _pid, status = os.waitpid(pid, 0)
     assert os.waitstatus_to_exitcode(status) == 93
@@ -706,7 +710,7 @@ def test_capture_writer_recovers_process_exit_before_transaction_journal(split_e
 def test_reconciliation_restores_conflicted_latest_from_baseline_and_additions(split_evidence, shared_payload):
     root, history, capture, path = split_evidence
     baseline_inventory = sources.read(history, sources.INVENTORY)
-    publish_current_capture.publish(root, history, capture, "gemma4", "dynamo_v2", "0.5.3")
+    publish_current_capture.publish(root, history, capture, "gemma4", "vllm_rust", "0.5.3")
     expected = (root / path).read_bytes()
     conflict = b"<<<<<<< branch-one\nconflicted YAML\n=======\nbranch-two\n>>>>>>> branch-two\n"
     (root / path).write_bytes(conflict + shared_payload)
@@ -722,11 +726,11 @@ def test_reconciliation_rejects_same_release_disagreement_before_replacing_lates
     branch_history = tmp_path / "branch-history"
     shutil.copytree(root, branch)
     shutil.copytree(history, branch_history)
-    publish_current_capture.publish(root, history, capture, "gemma4", "dynamo_v2", "0.5.3")
+    publish_current_capture.publish(root, history, capture, "gemma4", "vllm_rust", "0.5.3")
     conflicting = unified_history.load_yaml(capture)
     conflicting["document"]["diagnostic"] = None
     capture.write_text(unified_history.dump_yaml(conflicting))
-    publish_current_capture.publish(branch, branch_history, capture, "gemma4", "dynamo_v2", "0.5.3")
+    publish_current_capture.publish(branch, branch_history, capture, "gemma4", "vllm_rust", "0.5.3")
     for directory in (branch_history / "additions").iterdir():
         shutil.copytree(directory, history / "additions" / directory.name)
     before = (root / path).read_bytes()
@@ -739,9 +743,9 @@ def test_reconciliation_backfill_does_not_downgrade_baseline(split_evidence):
     root, history, capture, path = split_evidence
     # The baseline retains 0.5.2 even when a conflicted output cannot be read.
     document = unified_history.load_yaml(capture)
-    document["provenance"]["captured_with"]["dynamo_v2"] = "0.5.1"
+    document["provenance"]["captured_with"]["vllm_rust"] = "0.5.1"
     capture.write_text(unified_history.dump_yaml(document))
-    result = publish_current_capture.publish(root, history, capture, "gemma4", "dynamo_v2", "0.5.1")
+    result = publish_current_capture.publish(root, history, capture, "gemma4", "vllm_rust", "0.5.1")
     assert not result["current_advanced"]
     (root / path).write_bytes(b"<<<<<<< unresolved\n")
     publish_current_capture.reconcile(root, history)
@@ -760,7 +764,7 @@ def test_archive_and_descriptor_become_visible_together(split_evidence, monkeypa
             inspected.append(path)
 
     monkeypatch.setattr(publish_current_capture, "atomic_write", verify_during_staging)
-    publish_current_capture.publish(root, history, capture, "gemma4", "dynamo_v2", "0.5.3")
+    publish_current_capture.publish(root, history, capture, "gemma4", "vllm_rust", "0.5.3")
     assert len(inspected) == 1
     sources.verify(history, sources.history_pin(root, history))
 
@@ -788,8 +792,8 @@ def test_publication_guard_rejects_added_capture_discovery(split_evidence, tmp_p
     (view / "conformance/capture-source-guard.json").write_bytes(sources.encoded(guard))
     data = (root / path).read_bytes().split(b"\n", 1)[1]
     row = {**document["captures"][0], "family": "another",
-           "source": sources.STORE + "/families/another/dynamo_v2-0.5.2.yaml"}
-    target = root / "conformance/fixtures-unified-v2/families/another/dynamo_v2.yaml"
+           "source": sources.STORE + "/families/another/vllm_rust-0.5.2.yaml"}
+    target = root / "conformance/fixtures-unified-v2/families/another/vllm_rust.yaml"
     target.parent.mkdir()
     target.write_bytes(sources.selected_bytes(data, row, []))
     with pytest.raises(ValueError, match="discovery changed"):
@@ -812,11 +816,11 @@ def test_independent_family_captures_publish_concurrently_without_shared_mutatio
         retained_authored.write_bytes(authored.read_bytes())
         document = json.loads(json.dumps(snapshot))
         for record in document["records"].values():
-            record["member"] = f"conformance/fixtures-unified-v2/families/{family}/dynamo_v2-0.5.3.yaml"
+            record["member"] = f"conformance/fixtures-unified-v2/families/{family}/vllm_rust-0.5.3.yaml"
         data = unified_history.dump_yaml(document).replace("gemma4", family)
         candidate = tmp_path / (family + ".yaml")
         candidate.write_text(data)
-        jobs.append((root, history, candidate, family, "dynamo_v2", "0.5.3", "unified"))
+        jobs.append((root, history, candidate, family, "vllm_rust", "0.5.3", "unified"))
     (root / sources.PIN).write_bytes(sources.encoded(pin_history(history)))
     baseline = sources.read(history, sources.INVENTORY)
     pin = sources.read(root, sources.PIN)
@@ -842,7 +846,7 @@ def test_retained_history_admin_view_ignores_mutable_latest(split_evidence, tmp_
     (history / sources.DATASETS).write_bytes(sources.encoded([{"id": "base", "root": prefix}]))
     (root / sources.PIN).write_bytes(sources.encoded(pin_history(history)))
     if damage == "pending-unrelated":
-        pending = root / "conformance/fixtures-unified-v2/families/another/.capture-update-dynamo_v2.json"
+        pending = root / "conformance/fixtures-unified-v2/families/another/.capture-update-vllm_rust.json"
         pending.parent.mkdir(parents=True)
         pending.write_bytes(b"{}\n")
     else:
@@ -853,17 +857,17 @@ def test_retained_history_admin_view_ignores_mutable_latest(split_evidence, tmp_
     prepare_isolated_publication(root, history, view, monkeypatch, native_publisher,
                                  mode="history", retained_history_only=True)
     retained = unified_history.load_store(view / sources.STORE)
-    assert retained.histories["gemma4", "dynamo_v2"].resolve("dynamo_v2-0.5.2")
+    assert retained.histories["gemma4", "vllm_rust"].resolve("vllm_rust-0.5.2")
     sources.verify_prepared(view)
 
 
 def test_added_snapshot_is_in_combined_history_without_rewriting_baseline(split_evidence, tmp_path):
     root, history, capture, _path = split_evidence
-    publish_current_capture.publish(root, history, capture, "gemma4", "dynamo_v2", "0.5.3")
+    publish_current_capture.publish(root, history, capture, "gemma4", "vllm_rust", "0.5.3")
     view = tmp_path / "combined"
     sources.stage_history(root, view, history)
     store = unified_history.load_store(view / sources.STORE)
-    assert "dynamo_v2-0.5.3" in store.histories[("gemma4", "dynamo_v2")].captures
+    assert "vllm_rust-0.5.3" in store.histories[("gemma4", "vllm_rust")].captures
     descriptor = next((history / "additions").glob("*/*.json"))
     descriptor.unlink()
     with pytest.raises(ValueError, match="missing capture descriptor"):
@@ -889,10 +893,10 @@ def test_selected_release_is_independent_of_inherited_producer_identity(split_ev
     snapshot = unified_history.load_yaml(root / path)
     inherited = snapshot["records"]["text_only"]
     assert row["version"] == "0.5.2"
-    assert inherited["member"].endswith("dynamo_v2-0.5.0.yaml")
-    assert inherited["value"]["document"]["captured_with"]["dynamo_v2"] == "0.5.0"
+    assert inherited["member"].endswith("vllm_rust-0.5.0.yaml")
+    assert inherited["value"]["document"]["captured_with"]["vllm_rust"] == "0.5.0"
     with sources.unified_view(root) as view:
-        assert (view / "families/gemma4/dynamo_v2-0.5.2.yaml").is_file()
+        assert (view / "families/gemma4/vllm_rust-0.5.2.yaml").is_file()
 
 
 def test_reconciliation_selects_newest_of_two_branch_releases(split_evidence, tmp_path):
@@ -901,11 +905,11 @@ def test_reconciliation_selects_newest_of_two_branch_releases(split_evidence, tm
     other_history = tmp_path / "second-history"
     shutil.copytree(root, branch)
     shutil.copytree(history, other_history)
-    publish_current_capture.publish(root, history, capture, "gemma4", "dynamo_v2", "0.5.3")
+    publish_current_capture.publish(root, history, capture, "gemma4", "vllm_rust", "0.5.3")
     document = unified_history.load_yaml(capture)
-    document["provenance"]["captured_with"]["dynamo_v2"] = "0.5.4"
+    document["provenance"]["captured_with"]["vllm_rust"] = "0.5.4"
     capture.write_text(unified_history.dump_yaml(document))
-    publish_current_capture.publish(branch, other_history, capture, "gemma4", "dynamo_v2", "0.5.4")
+    publish_current_capture.publish(branch, other_history, capture, "gemma4", "vllm_rust", "0.5.4")
     for directory in (other_history / "additions").iterdir():
         shutil.copytree(directory, history / "additions" / directory.name)
     (root / path).write_bytes(b"<<<<<<< first-branch\n=======\nsecond-branch\n>>>>>>>\n")
@@ -940,13 +944,13 @@ def test_latest_staging_rejects_transient_capture_replacement(split_evidence, tm
 def test_history_guard_binds_the_evidence_actually_staged(split_evidence, tmp_path, monkeypatch, native_publisher):
     root, history, capture, _path = split_evidence
     document = unified_history.load_yaml(capture)
-    document["provenance"]["captured_with"]["dynamo_v2"] = "0.5.1"
+    document["provenance"]["captured_with"]["vllm_rust"] = "0.5.1"
     capture.write_text(unified_history.dump_yaml(document))
     original = sources.stage_history
 
     def add_after_copy(*args):
         manifest = original(*args)
-        assert not publish_current_capture.publish(root, history, capture, "gemma4", "dynamo_v2", "0.5.1")["current_advanced"]
+        assert not publish_current_capture.publish(root, history, capture, "gemma4", "vllm_rust", "0.5.1")["current_advanced"]
         return manifest
 
     monkeypatch.setattr(sources, "stage_history", add_after_copy)
@@ -973,7 +977,7 @@ def test_history_staging_rejects_transient_manifest_replacement(split_evidence, 
 
 def test_history_staging_rejects_transient_descriptor_replacement(split_evidence, tmp_path, monkeypatch):
     root, history, capture, _path = split_evidence
-    publish_current_capture.publish(root, history, capture, "gemma4", "dynamo_v2", "0.5.3")
+    publish_current_capture.publish(root, history, capture, "gemma4", "vllm_rust", "0.5.3")
     descriptor = next((history / "additions").glob("*/*.json")).relative_to(history).as_posix()
     original_read = sources.read
     reads = 0
@@ -1017,7 +1021,7 @@ def test_publication_guard_rejects_added_authored_family_during_staging(split_ev
 
 def test_history_staging_copies_only_admitted_baseline_files(split_evidence, tmp_path, monkeypatch):
     root, history, _capture, _path = split_evidence
-    relative = sources.STORE + "/families/gemma4/dynamo_v2-9.9.9.yaml"
+    relative = sources.STORE + "/families/gemma4/vllm_rust-9.9.9.yaml"
     extra = history / relative
     original_verify = sources.verify
 
@@ -1066,7 +1070,7 @@ def test_capture_writer_rejects_non_version_selections(split_evidence, version):
     root, history, capture, _path = split_evidence
     before = sources.current(root)
     with pytest.raises(ValueError, match="invalid Unified capture version"):
-        publish_current_capture.publish(root, history, capture, "demo", "dynamo_v2", version)
+        publish_current_capture.publish(root, history, capture, "demo", "vllm_rust", version)
     assert sources.current(root) == before
 
 
@@ -1075,7 +1079,7 @@ def test_capture_writer_rejects_retired_modes(split_evidence, mode):
     root, history, capture, _path = split_evidence
     before = sources.current(root)
     with pytest.raises(ValueError, match="only Unified conformance captures are supported"):
-        publish_current_capture.publish(root, history, capture, "demo", "dynamo_v2", "0.9.0", mode)
+        publish_current_capture.publish(root, history, capture, "demo", "vllm_rust", "0.9.0", mode)
     assert sources.current(root) == before
 
 
@@ -1132,7 +1136,7 @@ def test_recovery_accepts_journal_completed_after_discovery(split_evidence, monk
     with monkeypatch.context() as patch:
         patch.setattr(publish_current_capture, "atomic_write", pause_after_journal)
         with pytest.raises(SystemExit, match="paused capture owner"):
-            publish_current_capture.publish(root, history, capture, "gemma4", "dynamo_v2", "0.5.3")
+            publish_current_capture.publish(root, history, capture, "gemma4", "vllm_rust", "0.5.3")
     journal = sources.pending_updates(root)[0]
     original_lock = publish_current_capture.capture_lock
     completed = False
@@ -1142,7 +1146,7 @@ def test_recovery_accepts_journal_completed_after_discovery(split_evidence, monk
         nonlocal completed
         if not completed:
             completed = True
-            with original_lock(root, "gemma4", "dynamo_v2", "unified"):
+            with original_lock(root, "gemma4", "vllm_rust", "unified"):
                 publish_current_capture.finish(root, history, journal)
         with original_lock(*args):
             yield
@@ -1155,15 +1159,15 @@ def test_recovery_accepts_journal_completed_after_discovery(split_evidence, monk
     assert unified_history.load_yaml(root / path)["records"] == sources.independent_snapshot(unified_history.load_yaml(capture), unified_history.load_yaml(root / sources.STORE / "families/gemma4/inputs_and_golden.yaml"), source_member=sources.current(root)["captures"][0]["source"])["records"]
 
 
-def test_latest_parser_store_reads_versionless_files_without_staging(split_evidence, monkeypatch):
-    root, _history, _capture, _path = split_evidence
+def test_latest_parser_store_reads_versionless_files_without_staging(native_latest_fixture, monkeypatch):
+    root, _history, _capture, _path = native_latest_fixture
     before = {path: path.read_bytes() for path in (root / sources.STORE / "families").glob("*/*.yaml")}
     monkeypatch.setattr(sources, "unified_view", lambda *_: pytest.fail("latest parser staged versioned capture files"))
     monkeypatch.setattr(unified_archives, "inventory", lambda *_args, **_kwargs: pytest.fail("latest parser inventoried history"))
     monkeypatch.setattr(sources, "verify", lambda *_args: pytest.fail("latest parser verified history"))
     store, targets = unified_history.selected_materialization_store(root / sources.STORE, ["latest:dynamo_v2"])
-    assert targets == {"dynamo_v2": "0.5.2"}
-    assert set(store.histories) == {("gemma4", "dynamo_v2")}
+    assert targets == {}
+    assert set(store.native_latest) == {"gemma4"}
     assert {path: path.read_bytes() for path in before} == before
 
 
@@ -1177,12 +1181,12 @@ def test_selected_parser_inputs_exclude_history_only_families(split_evidence, tm
     document["golden_document"]["family"] = "qwen3_coder"
     historical.write_text(unified_history.dump_yaml(document))
 
-    store, _targets = unified_history.selected_materialization_store(root / sources.STORE, ["latest:dynamo_v2"])
+    store, _targets = unified_history.selected_materialization_store(root / sources.STORE, ["latest:vllm_rust"])
     assert set(store.families) == {"gemma4"}
     output = tmp_path / "selected"
     unified_history.materialize_store(root / sources.STORE, output, store=store)
     assert {path.name for path in (output / "inputs").iterdir()} == {"gemma4"}
-    captures = output / "dynamo_v2-0.5.2"
+    captures = output / "vllm_rust-0.5.2"
     assert capture_stimulus.validate_current_capture(captures, [output / "inputs"]) > 0
     # Scoping families must not hide a missing record inside a selected family.
     next((captures / "gemma4").glob("*.yaml")).unlink()
@@ -1211,18 +1215,22 @@ def test_explicit_alternate_dataset_has_its_own_pin(tmp_path):
 def test_published_latest_downloads_its_complete_source_and_keeps_producer(split_evidence):
     root, history, capture, path = split_evidence
     before = unified_history.load_yaml(capture)["records"]["text_only"]["value"]["document"]
-    published = publish_current_capture.publish(root, history, capture, "gemma4", "dynamo_v2", "0.5.3")
+    published = publish_current_capture.publish(root, history, capture, "gemma4", "vllm_rust", "0.5.3")
     latest = unified_history.load_yaml(root / path)
     assert latest["records"]["text_only"]["member"] == published["source"]
     assert unified_history.typed_equal(latest["records"]["text_only"]["value"]["document"], before)
-    assert latest["records"]["text_only"]["value"]["document"]["captured_with"]["dynamo_v2"] == "0.5.0"
+    assert latest["records"]["text_only"]["value"]["document"]["captured_with"]["vllm_rust"] == "0.5.0"
 
 
 @pytest.fixture
-def native_latest_fixture(split_evidence):
-    root, history, capture, latest = split_evidence
-    normalize_current.normalize(root)
-    return root, history, capture, root / latest
+def native_latest_fixture(tmp_path, monkeypatch):
+    root, history, capture, latest = _split_evidence(tmp_path, monkeypatch, "dynamo_v2")
+    latest = root / latest
+    authored = latest.with_name("inputs_and_golden.yaml")
+    authored.write_text(unified_history.dump_yaml(normalized_yaml.encode_family(unified_history.load_yaml(authored))))
+    latest.write_text("schema_version: 3\n")
+    publish_current_capture.replace_native_latest(root, _native_observations(root, "previous observation"))
+    return root, history, capture, latest
 
 
 def _native_observations(root, text="fresh observation"):
@@ -1296,6 +1304,17 @@ def test_native_latest_is_full_replacement_and_keeps_history(native_latest_fixtu
     publish_current_capture.reconcile(root, history)
     assert latest.read_bytes() == unified_history.dump_yaml(raw).encode()
     normalize_current.normalize(root, check=True)
+
+
+def test_current_rejects_sealed_dynamo_v2_latest(tmp_path, monkeypatch):
+    root, _, _, name = _split_evidence(tmp_path, monkeypatch, "dynamo_v2")
+    path = root / name
+    path.write_bytes(b"# legacy capture\n" + path.read_bytes())
+    message = "Dynamo v2 Latest requires versionless YAML without capture_selection"
+    with pytest.raises(ValueError, match=message):
+        sources.current(root)
+    with pytest.raises(ValueError, match=message):
+        unified_history.load_yaml(path)
 
 
 @pytest.mark.parametrize("field", ["capture_selection", "provenance", "origins", "producers", "version", "record_member", "record_producer", "recaptures"])

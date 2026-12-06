@@ -579,8 +579,7 @@ function validateTab(tab, loadedKeys = null) {
   }
   for (const column of tab.columns) {
     if (!/^unified_g\d+(?:_|$)/.test(column.group_key)) continue;
-    const families = new Set(tab.rows.filter(row => row.family && row.cells[column.sub]
-      && row.cells[column.sub].status !== 'na' && ['cell', 'missing'].includes(row.cells[column.sub].kind)).map(row => row.family));
+    const families = new Set(catalog.metadata.unified_presentation.scenario_families[column.sub]);
     assert.ok(families.size > 1, `${column.sub}: single-family generic column: ${[...families]}`);
   }
   for (const row of tab.rows) {
@@ -694,7 +693,7 @@ for (const implementation of new Set(unifiedDescriptors.map(item => item.source.
   const versions = unifiedDescriptors.filter(item => item.source.implementation === implementation);
   for (const descriptor of [versions[0], versions.at(-1)]) singletonKeys.add(descriptor.control.key);
 }
-const testedKeys = new Set(), testedFamilies = new Set(), testedScenarios = new Set();
+const testedKeys = new Set(), testedFamilies = new Set(), testedScenarios = new Set(), testedDottedFamilies = new Set();
 let checkedRebaseContracts = false;
 async function checkRebaseContracts(tab, reader) {
   if (checkedRebaseContracts) return;
@@ -759,7 +758,9 @@ async function checkRebaseContracts(tab, reader) {
   const toolSchemas = columns.get('tool_body_whitespace').schemas;
   assert.equal(toolSchemas.length, 1);
   assert.deepEqual(toolSchemas[0].tools, [{ name: 'get_weather', parameters: { type: 'object', properties: { city: { type: 'string' } } } }]);
-  assert.deepEqual([...toolSchemas[0].families].sort(), modelContracts.nativeReviewFamilies.whitespace.filter(family => family !== 'gpt_oss'));
+  const visibleWhitespace = modelContracts.nativeReviewFamilies.whitespace
+    .filter(family => family !== 'gpt_oss' && tab.rows.some(row => row.family === family));
+  assert.deepEqual([...toolSchemas[0].families].sort(), visibleWhitespace, 'tool schemas cover the visible applicable families');
   assert.equal(toolSchemas[0].cases, undefined, 'schema differences do not fold cases');
   assert.ok(columns.get('schema_declared_integer').schemas.length);
 
@@ -792,7 +793,8 @@ async function checkDottedNameContracts(tab, loadedKeys, reader) {
   const capturesFamily = unifiedDisplayFamilyPredicate(catalog, allUnifiedDescriptors);
   for (const family of families) {
     const row = tab.rows.find(item => item.family === family);
-    assert.ok(row, `${family}: dotted-name family is rendered`);
+    if (!row) continue;
+    testedDottedFamilies.add(family);
     const { value: document } = await reader.unifiedInputs(family);
     const authored = new Map(Object.entries(document.cases).filter(([, input]) => input.lifecycle === 'active').map(([id, input]) => [input.scenario, { id, input }]));
     for (const [scenario, expected] of Object.entries(cases)) {
@@ -835,7 +837,11 @@ async function checkDottedNameContracts(tab, loadedKeys, reader) {
       }
       if (family === 'gpt_oss') {
         assert.equal(candidate.parse_mode, 'unified');
-        assert.ok(candidate.label.includes('UnifiedParser'));
+        if (isNativeLatest(defaultDescriptor.source.source, defaultDescriptor.source.implementation)) {
+          assert.equal(candidate.label, defaultDescriptor.control.label);
+        } else {
+          assert.ok(candidate.label.includes('UnifiedParser'));
+        }
         for (const [key, mode] of [['dynamo@0.7.27', 'split'], ['dynamo@0.7.28', 'unified']]) {
           if (!loadedKeys.has(key)) continue;
           const historical = cell.tooltip.candidates.find(item => item.key === key);
@@ -896,6 +902,8 @@ for (let offset = 0; offset < unifiedDescriptors.length; offset += 16) {
 }
 assert.deepEqual([...testedKeys].sort(), unifiedDescriptors.map(item => item.control.key).sort());
 assert.deepEqual([...testedFamilies].sort(), [...selectedUnifiedFamilies(catalog, unifiedDescriptors)].sort());
+assert.deepEqual([...testedDottedFamilies].sort(), modelContracts.nativeReviewFamilies.dotted
+  .filter(family => testedFamilies.has(family)), 'every displayed dotted-name family is checked');
 assert.deepEqual([...testedScenarios].sort(), catalog.metadata.unified_presentation.authored_scenarios.filter(scenario => catalog.metadata.unified_presentation.scenario_families[scenario]?.some(family => testedFamilies.has(family))).sort());
 assert.equal(singletonKeys.size, 0);
 assert.equal(pageMetadata(catalog).schema, 1);

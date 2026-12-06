@@ -148,14 +148,17 @@ def _parse_yaml_raw(path: Path, text: str | bytes) -> dict:
 
 
 def _parse_yaml(path: Path, text: str | bytes) -> dict:
+    native_latest = normalized_yaml.is_native_latest(path)
+    if native_latest:
+        capture_sources.reject_sealed_native_latest(path, text.encode() if isinstance(text, str) else text)
     document = _parse_yaml_raw(path, text)
-    if document.get("schema_version") != normalized_yaml.SCHEMA:
-        return document
-    if "family" in document:
-        return normalized_yaml.expand_family(document)
+    if not native_latest:
+        if document.get("schema_version") != normalized_yaml.SCHEMA:
+            return document
+        if "family" in document:
+            return normalized_yaml.expand_family(document)
     authored_path = path.parent / FAMILY_DOCUMENT_NAME
     authored = _parse_yaml_raw(authored_path, authored_path.read_bytes())
-    native_latest = normalized_yaml.is_native_latest(path) and "capture_selection" not in document
     return normalized_yaml.expand_snapshot(document, authored, native_latest=native_latest)
 
 
@@ -1750,6 +1753,7 @@ def refresh_current_snapshots(checkout: Path, store: Store, *,
                               implementations=("dynamo_v1", "dynamo_v1_jail"),
                               versions: set[str] | None = None) -> list[Path]:
     """Publish independently readable latest snapshots from measured releases."""
+    implementations = tuple(implementation for implementation in implementations if implementation != "dynamo_v2")
     root = checkout / capture_sources.STORE
     replacements = {}
     fingerprints = {}
@@ -1799,8 +1803,6 @@ def refresh_current_snapshots(checkout: Path, store: Store, *,
             previous = path.read_bytes() if path.exists() else None
             if previous is not None:
                 header = _parse_yaml_raw(path, previous).get("capture_selection")
-                if normalized_yaml.is_native_latest(path, implementation) and header is None:
-                    continue
                 if header and _capture_release_sort_key(header["version"]) > _capture_release_sort_key(row["version"]):
                     continue
             lineage = [{"path": row["source"], **source_identity(row["source"].removeprefix(capture_sources.STORE + "/"))}]

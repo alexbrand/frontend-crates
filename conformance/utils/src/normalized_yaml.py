@@ -6,7 +6,6 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import re
 from collections import Counter
 from pathlib import PurePosixPath
 
@@ -16,16 +15,10 @@ SCHEMA = 3
 PRODUCER_FIELDS = {"captured_with", "capture_origin"}
 NATIVE_LATEST = "dynamo_v2.yaml"
 NATIVE_LATEST_LABEL = "main"
-NATIVE_LATEST_SCHEMA_HEADER = re.compile(rb"^schema_version: " + str(SCHEMA).encode() + rb"\r?$", re.MULTILINE)
 
 
 def is_native_latest(path, implementation="dynamo_v2"):
     return implementation == "dynamo_v2" and PurePosixPath(path).name == NATIVE_LATEST
-
-
-def has_native_latest_header(data: bytes) -> bool:
-    # A conflicted sealed file can still contain its original schema declaration.
-    return not data.startswith((b"capture_selection: ", b"<<<<<<<")) and bool(NATIVE_LATEST_SCHEMA_HEADER.search(data))
 
 
 def _key(value):
