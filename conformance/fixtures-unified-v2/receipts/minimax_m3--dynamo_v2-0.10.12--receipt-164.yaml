@@ -1,0 +1,7 @@
+adapter_sha256: 22c3d37d0b4b7b3eeb14fa0d28b539620285b146dd52a8e3eca672048f4c79f9
+crate_version: 0.10.11
+git_commit: 8f1e436cf8bdda0b533778e59e6e4f192d62bfc3
+implementation: dynamo_v2
+job_sha256: e977f7526c50e53e92cbe07a12dae56f97d805fd1388a7792c77731d8f641c9a
+source_sha256: e137b0174e2779e0ce9972e72e242b8b85358e9cf0bb631f09f1074d93aa9aa8
+version: 0.10.11
