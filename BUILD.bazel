@@ -6,6 +6,17 @@ load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//ci/bazel:python.bzl", "python_output_dir")
 load("//ci/bazel:rust.bzl", "workspace_crate")
 
+# Keep in step with the [[test]] entries in parsers/v2/Cargo.toml.
+_V2_EXPLICIT_TESTS = {
+    "structural_tag_xgrammar": "tests/registry/structural_tag_xgrammar.rs",
+    "harmony_continuation_allocations": "tests/gpt_oss/harmony_continuation_allocations.rs",
+    "gemma4_native_recovery": "tests/gemma4/gemma4_native_recovery.rs",
+    "vendor_registry": "tests/registry/vendor_registry.rs",
+    "blank_tool_turn_vendor": "tests/registry/blank_tool_turn_vendor.rs",
+    "vendor_parser_example": "tests/registry/vendor_parser_example.rs",
+    "kimi_structural_tag": "tests/shared/kimi_structural_tag.rs",
+}
+
 workspace_crate(path = "protocols", crate_name = "dynamo_protocols")
 
 workspace_crate(path = "decisions", crate_name = "dynamo_decisions", deps = [":protocols"])
@@ -29,9 +40,9 @@ workspace_crate(
     crate_name = "dynamo_parsers_v2",
     deps = [":parsers_structural-tag"],
     rustc_flags = ["-Copt-level=2"],
-    test_binaries = {"stamp_stream_token_ids_cli": ["stamp_stream_token_ids"]},
+    explicit_tests = _V2_EXPLICIT_TESTS,
     test_compile_data = {
-        "glm47_schema_conformance": [":glm47_schema_matrix"],
+        "glm47": [":glm47_schema_matrix"],
         "vendor_parser_example": ["parsers/v2/CUSTOM_PARSERS.md"],
     },
 )
@@ -50,6 +61,7 @@ workspace_crate(
 workspace_crate(
     path = "parsers/v2",
     crate_name = "dynamo_parsers_v2",
+    explicit_tests = _V2_EXPLICIT_TESTS,
     suffix = "_test_utils",
     crate_features = ["test-utils"],
     deps = [":parsers_structural-tag"],
@@ -63,6 +75,7 @@ workspace_crate(
 workspace_crate(
     path = "parsers/v2",
     crate_name = "dynamo_parsers_v2",
+    explicit_tests = _V2_EXPLICIT_TESTS,
     suffix = "_xgrammar",
     tests = ["structural_tag_xgrammar"],
     unit_test = False,
@@ -79,6 +92,7 @@ workspace_crate(
 workspace_crate(
     path = "parsers/v2",
     crate_name = "dynamo_parsers_v2",
+    explicit_tests = _V2_EXPLICIT_TESTS,
     suffix = "_xgrammar_0_2_7",
     tests = ["structural_tag_xgrammar"],
     unit_test = False,
