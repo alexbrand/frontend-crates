@@ -61,6 +61,7 @@ pub struct MuseSparkSpec {
 /// // The chat template writes one <|patch|> per image.
 /// let ids = [9, 200092, 10];
 /// assert_eq!(family.num_media_tokens(&media[0])?, 14);
+/// assert_eq!(family.num_feature_tokens(&media[0])?, 12);
 /// let layout = family.layout_from_metadata(&ids, &media)?;
 /// let expanded = token_layout::apply_layout(&ids, &layout, &[12], 64)?;
 /// assert_eq!(expanded.input_ids.len(), 2 + 14);
@@ -270,8 +271,13 @@ impl MmFamilyProcessor for MuseSparkProcessor {
     /// The span `tokens + 2`: the `<|image_start|>` and `<|image_end|>`
     /// around one `<|patch|>` per cell.
     fn num_media_tokens(&self, media: &MediaMetadata) -> Result<usize> {
+        Ok(self.num_feature_tokens(media)? + 2)
+    }
+
+    /// One `<|patch|>` per cell.
+    fn num_feature_tokens(&self, media: &MediaMetadata) -> Result<usize> {
         let (rows, cols) = self.image_grid(media)?;
-        Ok(rows as usize * cols as usize + 2)
+        Ok(rows as usize * cols as usize)
     }
 
     fn layout_from_metadata(
@@ -280,10 +286,7 @@ impl MmFamilyProcessor for MuseSparkProcessor {
         media: &[MediaMetadata],
     ) -> Result<TokenLayout> {
         let tokens = (media.iter())
-            .map(|item| {
-                let (rows, cols) = self.image_grid(item)?;
-                Ok(rows as usize * cols as usize)
-            })
+            .map(|item| self.num_feature_tokens(item))
             .collect::<Result<Vec<_>>>()?;
         self.expand(input_ids, &tokens)
     }
