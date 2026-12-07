@@ -816,7 +816,7 @@ impl MmFamilyProcessor for NemotronVlProcessor {
         let capabilities = Capabilities::new(true, self.spec.video.is_some(), false);
         match self.spec.sizing {
             NemotronVlSizing::Sglang => capabilities,
-            NemotronVlSizing::Hf => capabilities.counts_only(),
+            NemotronVlSizing::Hf | NemotronVlSizing::Vllm => capabilities.counts_only(),
         }
     }
 
