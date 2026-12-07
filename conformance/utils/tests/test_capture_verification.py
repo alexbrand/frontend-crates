@@ -66,13 +66,14 @@ def test_required_rust_job_publishes_executed_comparisons_even_after_failure():
     assert triggers["schedule"] == [{"cron": "17 6 * * *"}]
     assert "workflow_dispatch" in triggers
     upload = next(step for step in steps if step.get("name") == "Retain executed capture comparisons")
-    assert upload["if"] == "${{ !cancelled() && steps.rust.outputs.capture_report_directory != '' }}"
+    assert upload["if"] == "${{ needs.prepare.outputs.rust != 'false' && !cancelled() && steps.rust.outputs.capture_report_directory != '' }}"
     assert upload["with"]["path"] == "${{ steps.rust.outputs.capture_report_directory }}/*.json"
     assert upload["with"]["if-no-files-found"] == "error"
     # These job IDs own executed receipts and grammar compatibility; changes to
     # their scripts must run both checks without path-based admission.
     assert workflow["jobs"]["rust"]["needs"] == "prepare"
-    assert workflow["jobs"]["rust"]["if"] == "${{ needs.prepare.outputs.rust != 'false' }}"
+    assert "if" not in workflow["jobs"]["rust"]
+    assert steps[0]["name"] == "Report Rust checks already passed for unchanged inputs"
     for name in ("structural-tag-compat", "bazel-rust"):
         assert "if" not in workflow["jobs"][name]
     assert not (root / ".github/workflows/capture-approval.yml").exists()

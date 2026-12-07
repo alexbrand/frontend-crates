@@ -28,6 +28,9 @@ jobs:
   prepare:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
     outputs:
       validation_matrix: ${{ steps.validation.outputs.matrix }}
       conformance: ${{ steps.scope.outputs.conformance }}
@@ -43,8 +46,18 @@ jobs:
         run: |
           matrix=$(python3 conformance/utils/src/ci_plan.py --matrix)
           printf 'matrix=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+      - name: Check preceding Rust result
+        id: previous-rust
+        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/pull-request/') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_PUSH_BEFORE: ${{ github.event.before || '' }}
+        run: ci/bazel/ci.sh previous-rust
       - name: Select CI scopes
         id: scope
+        env:
+          CI_PUSH_BEFORE: ${{ github.event.before || '' }}
+          CI_PREVIOUS_RUST_SUCCESS: ${{ steps.previous-rust.outputs.success }}
         run: ci/bazel/ci.sh scope
 
   structural-tag-compat:
@@ -119,7 +132,6 @@ jobs:
 
   rust:
     needs: prepare
-    if: ${{ needs.prepare.outputs.rust != 'false' }}
     runs-on:
       group: Fastchecker
     timeout-minutes: 40
@@ -128,7 +140,12 @@ jobs:
       CARGO_MACHETE_VERSION: "0.9.2"
       CARGO_NEXTEST_VERSION: "0.9.145"
     steps:
+      - name: Report Rust checks already passed for unchanged inputs
+        if: ${{ needs.prepare.outputs.rust == 'false' }}
+        run: echo "The preceding commit passed Rust checks, and this push changes no Rust check inputs."
+
       - name: Checkout
+        if: ${{ needs.prepare.outputs.rust != 'false' }}
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           # Current fixture YAML is local; cargo tests materialize it without
@@ -138,15 +155,18 @@ jobs:
           fetch-depth: 0
 
       - name: Install Rust
+        if: ${{ needs.prepare.outputs.rust != 'false' }}
         run: rustup toolchain install
 
       - name: Install cargo tools
+        if: ${{ needs.prepare.outputs.rust != 'false' }}
         uses: taiki-e/install-action@9114bf4d891761788c546334fd37538eae1bf8b3 # v2.87.16
         with:
           tool: cargo-deny@${{ env.CARGO_DENY_VERSION }},cargo-machete@${{ env.CARGO_MACHETE_VERSION }},cargo-nextest@${{ env.CARGO_NEXTEST_VERSION }}
 
       - name: Restore workspace compilation cache
         id: cargo-cache
+        if: ${{ needs.prepare.outputs.rust != 'false' }}
         uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
         with:
           path: |
@@ -159,10 +179,11 @@ jobs:
 
       - name: Rust checks
         id: rust
+        if: ${{ needs.prepare.outputs.rust != 'false' }}
         run: ci/rust.sh ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'full' || '' }}
 
       - name: Retain executed capture comparisons
-        if: ${{ !cancelled() && steps.rust.outputs.capture_report_directory != '' }}
+        if: ${{ needs.prepare.outputs.rust != 'false' && !cancelled() && steps.rust.outputs.capture_report_directory != '' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: capture-verification
@@ -170,10 +191,11 @@ jobs:
           retention-days: 7
           if-no-files-found: error
       - name: Run parser arbitrary-precision feature mode
+        if: ${{ needs.prepare.outputs.rust != 'false' }}
         run: cargo test --locked -p dynamo-parsers-v2 --features arbitrary-precision --lib --test harmony_continuation_allocations
 
       - name: Save workspace compilation cache
-        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true' }}
+        if: ${{ needs.prepare.outputs.rust != 'false' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7 # v5.0.4
         with:
           path: |

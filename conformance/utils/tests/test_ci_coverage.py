@@ -5,6 +5,7 @@ from dataclasses import replace
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -462,7 +463,9 @@ def test_workflow_publishes_before_qualification_and_requires_every_lane():
     assert workflow["env"] == {"CONFORMANCE_INCLUDE_HISTORY": "true", "CONFORMANCE_COVERAGE": "exhaustive"}
     assert jobs["conformance-fixtures"]["needs"] == "prepare"
     assert jobs["rust"]["needs"] == "prepare"
-    assert jobs["rust"]["if"] == "${{ needs.prepare.outputs.rust != 'false' }}"
+    assert "if" not in jobs["rust"]
+    assert jobs["rust"]["steps"][0]["name"] == "Report Rust checks already passed for unchanged inputs"
+    assert jobs["rust"]["steps"][0]["if"] == "${{ needs.prepare.outputs.rust == 'false' }}"
     matrix = jobs["conformance-check"]
     assert set(matrix["needs"]) == {"prepare", "pages-build"}
     assert matrix["strategy"]["fail-fast"] is False
@@ -478,6 +481,13 @@ def test_workflow_publishes_before_qualification_and_requires_every_lane():
     assert any("ci_plan.py --matrix" in step.get("run", "") for step in prepare["steps"])
     scope = next(step for step in prepare["steps"] if step.get("id") == "scope")
     assert scope["run"] == "ci/bazel/ci.sh scope"
+    assert scope["env"]["CI_PUSH_BEFORE"] == "${{ github.event.before || '' }}"
+    assert scope["env"]["CI_PREVIOUS_RUST_SUCCESS"] == "${{ steps.previous-rust.outputs.success }}"
+    previous_rust = next(step for step in prepare["steps"] if step.get("id") == "previous-rust")
+    assert previous_rust["run"] == "ci/bazel/ci.sh previous-rust"
+    assert previous_rust["if"] == "${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/pull-request/') }}"
+    assert previous_rust["env"]["GH_TOKEN"] == "${{ github.token }}"
+    assert prepare["permissions"] == {"actions": "read", "contents": "read"}
     assert prepare["outputs"]["rust"] == "${{ steps.scope.outputs.rust }}"
     publication = json.dumps(jobs["pages-build"])
     assert "snapshot_parity" not in publication
@@ -491,37 +501,117 @@ def test_workflow_publishes_before_qualification_and_requires_every_lane():
     assert conversion < phase("catalog") < phase("publish") < phase("verify")
 
 
-@pytest.mark.parametrize(("paths", "ref_name", "conformance"), [
-    (["multimodal/src/lib.rs"], "pull-request/123", "false"),
-    (["multimodal/src/lib.rs", "protocols/src/lib.rs"], "pull-request/123", "true"),
-    (["multimodal/src/lib.rs"], "main", "true"),
+@pytest.mark.parametrize(("paths", "ref_name", "conformance", "rust", "before_valid", "previous_rust_success", "diff_error"), [
+    (["multimodal/src/lib.rs"], "pull-request/123", "false", "true", True, True, False),
+    (["multimodal/src/lib.rs", "protocols/src/lib.rs"], "pull-request/123", "true", "true", True, True, False),
+    (["docs/ci.md"], "pull-request/123", "true", "false", True, True, False),
+    (["parsers/v2/CUSTOM_PARSERS.md"], "pull-request/123", "true", "true", True, True, False),
+    (["parsers/v2/src/lib.rs"], "pull-request/123", "true", "true", True, True, False),
+    (["unknown.data"], "pull-request/123", "true", "true", True, True, False),
+    ([], "pull-request/123", "true", "false", True, True, False),
+    (["docs/ci.md"], "pull-request/123", "true", "true", True, False, False),
+    ([], "pull-request/123", "true", "true", True, False, False),
+    (["docs/ci.md"], "pull-request/123", "true", "true", False, True, False),
+    (["docs/ci.md"], "feature", "true", "true", True, True, True),
+    (["multimodal/src/lib.rs"], "main", "true", "true", True, False, False),
 ])
-def test_bazel_scope_preserves_multimodal_pruning_and_outputs_rust(tmp_path, paths, ref_name, conformance):
+def test_bazel_scope_preserves_multimodal_pruning_and_selects_rust_for_push_delta(
+        tmp_path, paths, ref_name, conformance, rust, before_valid,
+        previous_rust_success, diff_error):
     root = Path(__file__).resolve().parents[3]
     repo = tmp_path / "repo"
     repo.mkdir()
     subprocess.run(["git", "init", "--initial-branch=main"], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "config", "user.email", "ci@example.com"], cwd=repo, check=True)
     subprocess.run(["git", "config", "user.name", "CI"], cwd=repo, check=True)
+    (repo / "baseline.txt").write_text("baseline\n")
     for path in paths:
         target = repo / path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text("changed\n")
     subprocess.run(["git", "add", "."], cwd=repo, check=True)
     subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True, capture_output=True)
+    before = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, check=True,
+                            capture_output=True, text=True).stdout.strip()
     subprocess.run(["git", "update-ref", "refs/remotes/origin/main", "HEAD"], cwd=repo, check=True)
     subprocess.run(["git", "checkout", "-b", "change"], cwd=repo, check=True, capture_output=True)
     for path in paths:
         target = repo / path
         target.write_text("changed again\n")
     subprocess.run(["git", "add", "."], cwd=repo, check=True)
-    subprocess.run(["git", "commit", "-m", "change"], cwd=repo, check=True, capture_output=True)
+    if paths:
+        subprocess.run(["git", "commit", "-m", "change"], cwd=repo, check=True, capture_output=True)
+    else:
+        subprocess.run(["git", "commit", "--allow-empty", "-m", "empty push"], cwd=repo,
+                       check=True, capture_output=True)
     output = tmp_path / "github-output"
+    event_before = before if before_valid else "missing-before-object"
+    event_name = "push"
+    ref = "refs/heads/main" if ref_name == "main" else "refs/heads/pull-request/123"
+    environment = {**os.environ, "GITHUB_EVENT_NAME": event_name,
+                   "CI_PUSH_BEFORE": event_before,
+                   "CI_PREVIOUS_RUST_SUCCESS": str(previous_rust_success).lower(),
+                   "GITHUB_REF": ref, "GITHUB_REF_NAME": ref_name,
+                   "GITHUB_OUTPUT": str(output)}
+    if diff_error:
+        real_git = shutil.which("git")
+        assert real_git
+        commands = tmp_path / "commands"
+        commands.mkdir()
+        git = commands / "git"
+        git.write_text(f'#!/bin/sh\nif [ "$1" = diff ]; then exit 2; fi\nexec {real_git} "$@"\n')
+        git.chmod(0o755)
+        environment["PATH"] = str(commands) + os.pathsep + environment["PATH"]
     result = subprocess.run(["bash", str(root / "ci/bazel/ci.sh"), "scope"], cwd=repo,
-                            env={**os.environ, "GITHUB_REF_NAME": ref_name, "GITHUB_OUTPUT": str(output)},
+                            env=environment,
                             capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert output.read_text().splitlines() == [f"conformance={conformance}", "rust=true"]
+    assert output.read_text().splitlines() == [f"conformance={conformance}", f"rust={rust}"]
+
+
+@pytest.mark.parametrize(("run_id", "job_result", "api_error", "expected"), [
+    ("", "false", False, "false"),
+    ("present", "false", False, "false"),
+    ("present", "true", False, "true"),
+    ("present", "true", "runs", "false"),
+    ("present", "true", "jobs", "false"),
+])
+def test_bazel_previous_rust_requires_a_successful_completed_job(tmp_path, run_id, job_result, api_error, expected):
+    root = Path(__file__).resolve().parents[3]
+    commands = tmp_path / "commands"
+    commands.mkdir()
+    gh = commands / "gh"
+    gh.write_text(
+        "#!/usr/bin/env bash\n"
+        "if [[ $* == *'/actions/workflows/ci.yml/runs?'* ]]; then\n"
+        "  [[ ${FAKE_GH_API_ERROR:-} == runs ]] && exit 1\n"
+        "  if [[ ${FAKE_GH_RUN_ID:-} == present ]]; then\n"
+        "    printf '{\"workflow_runs\":[{\"head_sha\":\"%s\",\"head_branch\":\"pull-request/678\",\"event\":\"push\",\"run_number\":1,\"run_attempt\":1,\"status\":\"completed\",\"conclusion\":\"success\",\"id\":123}]}\\n' \"$CI_PUSH_BEFORE\"\n"
+        "  else\n"
+        "    printf '{\"workflow_runs\":[]}\\n'\n"
+        "  fi\n"
+        "elif [[ $* == *'/actions/runs/123/attempts/1/jobs?'* ]]; then\n"
+        "  [[ ${FAKE_GH_API_ERROR:-} == jobs ]] && exit 1\n"
+        "  if [[ ${FAKE_GH_JOB_RESULT:-false} == true ]]; then\n"
+        "    printf '{\"jobs\":[{\"name\":\"rust\",\"conclusion\":\"success\",\"steps\":[{\"name\":\"Rust checks\",\"conclusion\":\"success\"},{\"name\":\"Run parser arbitrary-precision feature mode\",\"conclusion\":\"success\"}]}]}\\n'\n"
+        "  else\n"
+        "    printf '{\"jobs\":[{\"name\":\"rust\",\"conclusion\":\"failure\",\"steps\":[]}]}\\n'\n"
+        "  fi\n"
+        "else\n"
+        "  exit 2\n"
+        "fi\n"
+    )
+    gh.chmod(0o755)
+    output = tmp_path / "github-output"
+    environment = {**os.environ, "PATH": str(commands) + os.pathsep + os.environ["PATH"],
+                   "GITHUB_OUTPUT": str(output), "GITHUB_REPOSITORY": "ai-dynamo/frontend-crates",
+                   "GITHUB_REF_NAME": "pull-request/678", "CI_PUSH_BEFORE": "a" * 40,
+                   "FAKE_GH_RUN_ID": run_id, "FAKE_GH_JOB_RESULT": job_result,
+                   "FAKE_GH_API_ERROR": api_error or ""}
+    result = subprocess.run(["bash", str(root / "ci/bazel/ci.sh"), "previous-rust"],
+                            cwd=tmp_path, env=environment, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert output.read_text().splitlines() == [f"success={expected}"]
 
 
 @pytest.mark.parametrize(("ref", "pr_number", "expected_save"), [
